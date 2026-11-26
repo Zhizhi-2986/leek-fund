@@ -28,6 +28,7 @@ import {
   yToPrice,
 } from '../kline-math.js'
 import { DailyPanel } from './DailyPanel.js'
+import { startVisiblePolling } from './visible-polling.js'
 import s from './styles.module.css'
 
 export interface KlineBar {
@@ -454,11 +455,13 @@ export function StockDetailPane({
   code,
   name,
   tabKey,
+  visible,
   onClose,
 }: {
   code: string
   name: string
   tabKey: string
+  visible: boolean
   onClose?: () => void
 }): JSX.Element {
   const [detail, setDetail] = useState<StockDetailData | null>(null)
@@ -466,37 +469,38 @@ export function StockDetailPane({
   const [view, setView] = useState<DetailViewMode>(() => readDetailView(tabKey))
 
   useEffect(() => {
+    if (!visible) return
     let active = true
-    let timer: ReturnType<typeof setInterval> | undefined
-    const controller = new AbortController()
+    let controller: AbortController | undefined
 
     const load = async (): Promise<void> => {
+      controller?.abort()
+      const request = new AbortController()
+      controller = request
       try {
         const res = await fetch('/leek-fund/api/quoteDetail', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ code }),
-          signal: controller.signal,
+          signal: request.signal,
         })
         const json = (await res.json()) as StockDetailData & { error?: string }
-        if (!active) return
+        if (!active || request.signal.aborted) return
         if (!res.ok || json.error) throw new Error(json.error ?? `HTTP ${res.status}`)
         setDetail(json)
         setError(null)
       } catch (err) {
-        if (!active || (err instanceof DOMException && err.name === 'AbortError')) return
+        if (!active || request.signal.aborted) return
         setError(err instanceof Error ? err.message : '加载失败')
       }
     }
 
-    void load()
-    timer = setInterval(() => void load(), REFRESH_MS)
+    const stop = startVisiblePolling(() => void load(), () => controller?.abort(), REFRESH_MS)
     return () => {
       active = false
-      if (timer) clearInterval(timer)
-      controller.abort()
+      stop()
     }
-  }, [code])
+  }, [code, visible])
 
   const switchView = (mode: DetailViewMode): void => {
     setView(mode)

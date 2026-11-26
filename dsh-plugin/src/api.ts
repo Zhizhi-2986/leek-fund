@@ -271,6 +271,7 @@ export async function handleApiRequest(
         let outcome: MutationResult
         await deps.store.mutate((state) => {
           outcome = mutateOp(state, op, args)
+          return outcome
         })
         if (!outcome!.ok) writeOk(res, { ok: false, error: outcome!.error })
         else {

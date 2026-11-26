@@ -1,6 +1,6 @@
 /**
  * LeekFund stock tree: A-share watchlist grouped into holdings / watch /
- * ungroupped / custom groups (two levels), with 2s live quotes, red-up
+ * ungroupped / custom groups (two levels), with periodically refreshed quotes, red-up
  * green-down colors, group up/down/flat summaries, drag reordering, a right
  * click menu and the top ticker. Parity with the Hermes Desktop plugin.
  */
@@ -17,10 +17,11 @@ import { AlertPanel } from './AlertPanel.js'
 import { PlusIcon, RefreshIcon } from './icons.js'
 import { SearchDialog } from './SearchDialog.js'
 import { TopTicker } from './TopTicker.js'
+import { startVisiblePolling } from './visible-polling.js'
 import type { Group, Quote, SpeedRankingItem } from './types.js'
 import s from './styles.module.css'
 
-const REFRESH_MS = 2000
+const REFRESH_MS = 3_000
 
 /**
  * Expanded group keys per tab id: the official right Sidebar keeps no per-tab
@@ -175,6 +176,7 @@ export function StockTreeView({
     abortRef.current = controller
     try {
       const data = await fetchSnapshot(controller.signal)
+      if (controller.signal.aborted) return
       setSnapshot(data)
       setClock(Date.now())
       setLoadFailed(false)
@@ -189,12 +191,7 @@ export function StockTreeView({
 
   useEffect(() => {
     if (!visible) return
-    void load()
-    const timer = setInterval(() => void load(), REFRESH_MS)
-    return () => {
-      clearInterval(timer)
-      if (abortRef.current) abortRef.current.abort()
-    }
+    return startVisiblePolling(() => void load(), () => abortRef.current?.abort(), REFRESH_MS)
   }, [visible, load])
 
   // Keep the expansion set beside the tab: the docked body unmounts while
@@ -676,6 +673,7 @@ export function StockTreeView({
               code={selected.code}
               name={selected.name}
               tabKey={tabId}
+              visible={visible}
               onClose={() => setSelected(null)}
             />
           </div>

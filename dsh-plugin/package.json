@@ -1,6 +1,9 @@
 {
   "name": "dsh-leek-fund",
   "version": "0.1.0",
+  "engines": {
+    "node": "^22.13.0 || >=23.4.0"
+  },
   "description": "LeekFund A-share stock quotes, watchlist, two-level groups and holding/watch marks as a DeepSeek Harness plugin, with a quotes tab on the official right Sidebar.",
   "keywords": [
     "dsh-plugin",

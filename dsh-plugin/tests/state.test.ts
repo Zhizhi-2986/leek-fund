@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { pathToFileURL } from 'node:url'
 import {
   addStock,
   categoryOf,
@@ -227,7 +230,19 @@ describe('marks and watchlist mutations', () => {
 
 describe('state store persistence', () => {
   it('resolves the default state path under the user DSH home', () => {
-    assert.equal(resolveStatePath(), join(homedir(), '.dsh', 'leek-fund', 'state.json'))
+    assert.equal(resolveStatePath(), join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'leek-fund', 'state.json'))
+  })
+
+  it('stores state inside the configured DSH data directory', () => {
+    const previous = process.env.DSH_HOME
+    try {
+      process.env.DSH_HOME = '/tmp/dsh-fund-custom-home'
+      assert.equal(resolveStatePath(), '/tmp/dsh-fund-custom-home/leek-fund/state.json')
+      assert.equal(resolveStatePath('/tmp/explicit-state.json'), '/tmp/explicit-state.json')
+    } finally {
+      if (previous === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previous
+    }
   })
 
   it('saves and reloads state atomically', async () => {
@@ -257,6 +272,164 @@ describe('state store persistence', () => {
       const store = createStateStore(join(dir, 'nope', 'state.json'))
       const state = await store.load()
       assert.deepEqual(state.stocks, defaultState().stocks)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves concurrent mutations from stores sharing a path', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'leek-fund-test-'))
+    try {
+      const path = join(dir, 'state.json')
+      const stores = [createStateStore(path), createStateStore(path)]
+      await Promise.all(Array.from({ length: 20 }, (_, index) =>
+        stores[index % stores.length]!.mutate((state) => addStock(state, `sh${String(600000 + index)}`)),
+      ))
+      const state = await stores[0]!.load()
+      for (let index = 0; index < 20; index++) assert.ok(state.stocks.includes(`sh${600000 + index}`))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves concurrent changes from separate host processes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'leek-fund-process-test-'))
+    const file = join(dir, 'state.json')
+    const moduleUrl = pathToFileURL(join(process.cwd(), 'src/state.ts')).href
+    const script = `
+      const { createStateStore, addStock } = await import(process.argv[1]);
+      const store = createStateStore(process.argv[2]);
+      const base = Number(process.argv[3]);
+      process.send('ready');
+      await new Promise(resolve => process.once('message', resolve));
+      for (let i = 0; i < 20; i++) await store.mutate(state => addStock(state, 'sh' + (base + i)));
+      process.disconnect();
+    `
+    const children = [600000, 601000].map((base) => spawn(process.execPath,
+      ['--import', 'tsx', '--input-type=module', '-e', script, moduleUrl, file, String(base)],
+      { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }))
+    try {
+      await Promise.all(children.map((child) => once(child, 'message')))
+      const exits = children.map((child) => once(child, 'exit'))
+      for (const child of children) child.send('start')
+      for (const [code] of await Promise.all(exits)) assert.equal(code, 0)
+      const state = await createStateStore(file).load()
+      for (const base of [600000, 601000]) {
+        for (let index = 0; index < 20; index++) assert.ok(state.stocks.includes(`sh${base + index}`))
+      }
+    } finally {
+      for (const child of children) if (child.exitCode === null) child.kill()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('serializes paths that refer to the same state directory through a symlink', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'leek-fund-test-'))
+    try {
+      const actual = join(dir, 'actual')
+      const alias = join(dir, 'alias')
+      await mkdir(actual)
+      await symlink(actual, alias, 'dir')
+      const first = createStateStore(join(actual, 'state.json'))
+      const second = createStateStore(join(alias, 'state.json'))
+      await Promise.all([
+        first.mutate((state) => addStock(state, 'sh600000')),
+        second.mutate((state) => addStock(state, 'sh600001')),
+      ])
+      const state = await first.load()
+      assert.ok(state.stocks.includes('sh600000'))
+      assert.ok(state.stocks.includes('sh600001'))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('releases a process lock when the owning host exits unexpectedly', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'leek-fund-process-test-'))
+    const file = join(dir, 'state.json')
+    const script = `
+      import { DatabaseSync } from 'node:sqlite';
+      const lock = new DatabaseSync(process.argv[1] + '.lock');
+      lock.exec('BEGIN IMMEDIATE');
+      process.send('locked');
+      setInterval(() => {}, 1000);
+    `
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file],
+      { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] })
+    try {
+      await once(child, 'message')
+      const exited = once(child, 'exit')
+      const started = Date.now()
+      const write = createStateStore(file).mutate((value) => addStock(value, 'sh600000'))
+      const outcome = write.then((state) => ({ state }), (error: unknown) => ({ error }))
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      child.kill('SIGKILL')
+      await exited
+      const result = await outcome
+      assert.ok('state' in result, 'waiting for another process should not block this host')
+      assert.ok(result.state?.stocks.includes('sh600000'))
+      assert.ok(Date.now() - started < 2000, 'the event loop can release the lock holder promptly')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects corrupt state without replacing it during a mutation', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'leek-fund-test-'))
+    try {
+      const path = join(dir, 'state.json')
+      await writeFile(path, '{broken', 'utf8')
+      const store = createStateStore(path)
+      await assert.rejects(store.load())
+      await assert.rejects(store.mutate((state) => addStock(state, 'sh600000')))
+      assert.equal(await readFile(path, 'utf8'), '{broken')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not replace a JSON state file with an invalid structure', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'leek-fund-test-'))
+    try {
+      const path = join(dir, 'state.json')
+      await writeFile(path, '{"stocks":"invalid"}', 'utf8')
+      const store = createStateStore(path)
+      await assert.rejects(store.mutate((state) => addStock(state, 'sh600000')))
+      assert.equal(await readFile(path, 'utf8'), '{"stocks":"invalid"}')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves state when group or mark fields are structurally invalid', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'leek-fund-test-'))
+    try {
+      const path = join(dir, 'state.json')
+      const malformed = [
+        { stocks: ['sh600000'], groups: 'damaged' },
+        { stocks: ['sh600000'], holdingCodes: 'damaged' },
+        { stocks: ['sh600000'], groups: [{ id: 'g', name: 'G', category: 'A', stockCodes: 'damaged' }] },
+      ]
+      for (const value of malformed) {
+        const original = JSON.stringify(value)
+        await writeFile(path, original, 'utf8')
+        await assert.rejects(createStateStore(path).mutate((state) => addStock(state, 'sh600001')))
+        assert.equal(await readFile(path, 'utf8'), original)
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('continues processing queued changes after a failed mutation', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'leek-fund-test-'))
+    try {
+      const store = createStateStore(join(dir, 'state.json'))
+      const failed = store.mutate(() => { throw new Error('mutation failed') })
+      const successful = store.mutate((state) => addStock(state, 'sh600000'))
+      await assert.rejects(failed, /mutation failed/)
+      assert.ok((await successful).stocks.includes('sh600000'))
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

@@ -88,6 +88,7 @@ function clientBundle(pluginId: string, entryFile: string): UserConfig {
     outDir: 'lib',
     format: 'cjs',
     platform: 'browser',
+    target: 'es2022',
     dts: false,
     sourcemap: true,
     clean: false,

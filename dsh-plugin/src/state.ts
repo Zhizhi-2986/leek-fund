@@ -6,9 +6,12 @@
  * (dashboard/plugin_api.py, STATE_VERSION = 2) so the data stays semantically
  * compatible with the VSCode LeekFund extension.
  */
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { Category, Group, State } from './types.js'
 
 export const STATE_VERSION = 2
@@ -166,19 +169,50 @@ export function normalizeState(raw: unknown): State {
   return normalized
 }
 
-async function readJson(path: string, fallback: () => State): Promise<State> {
-  try {
-    return normalizeState(JSON.parse(await readFile(path, 'utf8')))
-  } catch {
-    return fallback()
+function validateStateDocument(value: unknown): void {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('invalid state file')
+  const source = value as Record<string, unknown>
+  const validateArray = (object: Record<string, unknown>, key: string, required = false): void => {
+    const field = object[key]
+    if (field === undefined && !required) return
+    if (!Array.isArray(field) || field.some((item) => typeof item !== 'string')) throw new Error(`invalid state field: ${key}`)
   }
+  validateArray(source, 'stocks', true)
+  for (const key of ['holdingCodes', 'holding_codes', 'watchCodes', 'watch_codes', 'focusCodes', 'focus_codes', 'statusBarStockCodes', 'status_bar_stock_codes']) {
+    validateArray(source, key)
+  }
+  if (source.groups === undefined) return
+  if (!Array.isArray(source.groups)) throw new Error('invalid state field: groups')
+  for (const group of source.groups) {
+    if (typeof group !== 'object' || group === null || Array.isArray(group)) throw new Error('invalid state group')
+    const record = group as Record<string, unknown>
+    if (['id', 'name', 'category'].some((key) => typeof record[key] !== 'string')) throw new Error('invalid state group')
+    validateArray(record, 'stockCodes')
+    validateArray(record, 'stock_codes')
+    for (const key of ['parentId', 'parent_id']) {
+      if (record[key] !== undefined && record[key] !== null && typeof record[key] !== 'string') throw new Error('invalid state group parent')
+    }
+  }
+}
+
+async function readJson(path: string, fallback: () => State): Promise<State> {
+  let text: string
+  try {
+    text = await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fallback()
+    throw error
+  }
+  const value: unknown = JSON.parse(text)
+  validateStateDocument(value)
+  return normalizeState(value)
 }
 
 async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
-  const temporary = `${path}.tmp-${process.pid}-${Date.now()}`
+  const temporary = `${path}.${randomUUID()}.tmp`
   try {
-    await writeFile(temporary, JSON.stringify(value, null, 2), 'utf8')
+    await writeFile(temporary, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
     await rename(temporary, path)
   } catch (error) {
     await rmQuiet(temporary)
@@ -195,16 +229,15 @@ async function rmQuiet(path: string): Promise<void> {
 }
 
 /** Resolve the state file path. The plugin runtime calls this without a
- * parameter so state lands under `~/.dsh/leek-fund/state.json`; the parameter
+ * parameter so state lands under the configured DSH home; the parameter
  * exists for tests and direct store construction. */
 export function resolveStatePath(dataPath?: string): string {
   if (dataPath) return dataPath
-  return join(homedir(), '.dsh', 'leek-fund', 'state.json')
+  return join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'leek-fund', 'state.json')
 }
 
 export interface StateStore {
   load(): Promise<State>
-  save(state: State): Promise<State>
   /** Run `mutator` on the loaded state and persist the result. When the
    * mutator returns a failed `MutationResult`, the state is left untouched
    * and nothing is written. */
@@ -213,23 +246,68 @@ export interface StateStore {
   readonly path: string
 }
 
+const stateQueues = new Map<string, Promise<void>>()
+const STATE_LOCK_TIMEOUT_MS = 5000
+const STATE_LOCK_RETRY_MS = 25
+
+async function acquireStateLock(lock: DatabaseSync): Promise<void> {
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS
+  for (;;) {
+    try {
+      lock.exec('BEGIN IMMEDIATE')
+      return
+    } catch (error) {
+      if (typeof error !== 'object' || error === null || !('errcode' in error) || error.errcode !== 5 || Date.now() >= deadline) throw error
+      await delay(STATE_LOCK_RETRY_MS)
+    }
+  }
+}
+
+async function serializeState<T>(path: string, operation: () => Promise<T>): Promise<T> {
+  await mkdir(dirname(path), { recursive: true })
+  const canonicalPath = join(await realpath(dirname(path)), basename(path))
+  const previous = stateQueues.get(canonicalPath) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>((resolve) => { release = resolve })
+  stateQueues.set(canonicalPath, current)
+  await previous
+  try {
+    // SQLite owns an OS-backed lock which is released if a host process exits.
+    // Lock contention is retried asynchronously so other requests can run.
+    const lock = new DatabaseSync(`${canonicalPath}.lock`)
+    try {
+      await acquireStateLock(lock)
+      try {
+        return await operation()
+      } finally {
+        lock.exec('ROLLBACK')
+      }
+    } finally {
+      lock.close()
+    }
+  } finally {
+    release()
+    if (stateQueues.get(canonicalPath) === current) stateQueues.delete(canonicalPath)
+  }
+}
+
 export function createStateStore(dataPath?: string): StateStore {
   const path = resolveStatePath(dataPath)
+  const queueKey = resolve(path)
   return {
     path,
     async load() {
       return readJson(path, defaultState)
     },
-    async save(state: State) {
-      const normalized = normalizeState(state)
-      await writeJsonAtomic(path, normalized)
-      return normalized
-    },
     async mutate(mutator: (state: State) => void | MutationResult) {
-      const state = normalizeState(await readJson(path, defaultState))
-      const outcome = mutator(state)
-      if (outcome && !outcome.ok) return state
-      return this.save(state)
+      return serializeState(queueKey, async () => {
+        const state = await readJson(path, defaultState)
+        const outcome = mutator(state)
+        if (outcome && !outcome.ok) return state
+        const normalized = normalizeState(state)
+        await writeJsonAtomic(path, normalized)
+        return normalized
+      })
     },
   }
 }

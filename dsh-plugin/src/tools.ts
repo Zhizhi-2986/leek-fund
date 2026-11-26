@@ -39,6 +39,7 @@ async function runMutation(
   let result!: MutationResult
   await store.mutate((state) => {
     result = mutator(state)
+    return result
   })
   return result
 }

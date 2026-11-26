@@ -9,7 +9,7 @@ DSH Desktop 插件 `dsh-leek-fund` 提供股票行情、自选分组和行情提
 
 ```sh
 cd dsh-plugin
-npm install
+npm ci
 npm run build
 ```
 
