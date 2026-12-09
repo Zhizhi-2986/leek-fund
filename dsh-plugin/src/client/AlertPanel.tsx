@@ -1,10 +1,34 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { createAlertRule, deleteAlertRule, fetchAlertEvents, fetchAlertRules, type AlertEvent, type AlertRule, type NewAlertRule } from './api.js'
+import {
+  createAlertRule,
+  deleteAlertRule,
+  fetchAlertEvents,
+  fetchAlertRules,
+  fetchAlertStatus,
+  type AlertEvent,
+  type AlertMonitorStatus,
+  type AlertRule,
+  type NewAlertRule,
+} from './api.js'
 import { notificationMonitor, type NotificationStatus } from './notification.js'
 import s from './styles.module.css'
 
 const EVENTS_REFRESH_MS = 15_000
+
+function permissionLabel(permission: NotificationStatus['permission']): string {
+  if (permission === 'granted') return '已授权（系统是否显示取决于操作系统/浏览器设置）'
+  if (permission === 'denied') return '已拒绝'
+  if (permission === 'unsupported') return '当前环境不支持'
+  return '未启用'
+}
+
+function checkTime(status: AlertMonitorStatus): string {
+  if (!status.lastCheckAt) return '尚未检查'
+  const at = new Date(status.lastCheckAt)
+  if (!Number.isFinite(at.getTime())) return '尚未检查'
+  return at.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+}
 
 function ruleLabel(rule: Pick<AlertRule, 'kind' | 'direction' | 'threshold'>): string {
   return `${rule.kind === 'price' ? '目标价' : '涨跌幅'}${rule.direction === 'above' ? '≥' : '≤'}${rule.threshold}${rule.kind === 'percent' ? '%' : '元'}`
@@ -31,6 +55,7 @@ export function AlertPanel({ codes, selectedCode, onClose }: {
   const [history, setHistory] = useState<AlertEvent[]>([])
   const [showHistory, setShowHistory] = useState(false)
   const [status, setStatus] = useState<NotificationStatus>(() => notificationMonitor.getStatus())
+  const [monitor, setMonitor] = useState<AlertMonitorStatus | undefined>(undefined)
   const [code, setCode] = useState(selectedCode ?? codes[0] ?? '')
   const [kind, setKind] = useState<NewAlertRule['kind']>('price')
   const [direction, setDirection] = useState<NewAlertRule['direction']>('above')
@@ -40,10 +65,15 @@ export function AlertPanel({ codes, selectedCode, onClose }: {
 
   const refresh = useCallback(async () => {
     try {
-      const [nextRules, nextEvents] = await Promise.all([fetchAlertRules(), fetchAlertEvents()])
+      const [nextRules, nextEvents, nextStatus] = await Promise.all([
+        fetchAlertRules(),
+        fetchAlertEvents(),
+        fetchAlertStatus().catch(() => undefined),
+      ])
       setRules(nextRules.rules)
       setToday(nextEvents.today.slice(0, 3))
       setHistory(nextEvents.events.slice(0, 10))
+      setMonitor(nextStatus?.status)
       setError(undefined)
     } catch (cause) {
       setError(`提醒列表更新失败：${cause instanceof Error ? cause.message : String(cause)}`)
@@ -140,6 +170,24 @@ export function AlertPanel({ codes, selectedCode, onClose }: {
             {status.permission === 'default' && (
               <button type="button" className={s.alertLink} onClick={() => { void notificationMonitor.enable() }}>启用桌面通知</button>
             )}
+            <div className={s.alertMonitor}>
+              <div><span>桌面通知</span><b>{permissionLabel(status.permission)}</b></div>
+              <div>
+                <span>提醒监控</span>
+                <b>{monitor?.running ? '运行中' : '未运行'}</b>
+              </div>
+              <div><span>最近检查</span><b>{monitor ? checkTime(monitor) : '尚未检查'}</b></div>
+              <div><span>本轮状态</span><b>{monitor?.reasonLabel ?? '提醒监控未运行'}</b></div>
+              {monitor?.lastError ? (
+                <div className={s.alertError}>最近错误：{monitor.lastError}</div>
+              ) : null}
+              {monitor && monitor.staleCodes.length > 0 ? (
+                <div className={s.alertMuted}>行情过期或非交易时段：{monitor.staleCodes.join(', ')}</div>
+              ) : null}
+              {monitor && monitor.missingCodes.length > 0 ? (
+                <div className={s.alertMuted}>无行情代码：{monitor.missingCodes.join(', ')}</div>
+              ) : null}
+            </div>
             {error && <div className={s.alertError} role="alert">{error}</div>}
             <div className={s.alertSettings}>
               <div className={s.alertHeading}><strong>提醒规则</strong><span className={s.alertMuted}>{rules.length} 条</span></div>
@@ -159,7 +207,22 @@ export function AlertPanel({ codes, selectedCode, onClose }: {
               </div>
               {rules.map((rule) => (
                 <div key={rule.id} className={s.alertRule}>
-                  <span>{rule.code} · {rule.kind === 'price' ? '目标价' : '涨跌幅'} {rule.direction === 'above' ? '≥' : '≤'} {rule.threshold}{rule.kind === 'percent' ? '%' : '元'}</span>
+                  <span>
+                    {rule.code} · {rule.kind === 'price' ? '目标价' : '涨跌幅'} {rule.direction === 'above' ? '≥' : '≤'} {rule.threshold}{rule.kind === 'percent' ? '%' : '元'}
+                    <em className={s.alertRuleState}>
+                      {today.some((event) => event.ruleId === rule.id) || history.some((event) => event.ruleId === rule.id)
+                        ? '今日已触发'
+                        : monitor?.reason === 'market-closed'
+                          ? '休市未检查'
+                          : monitor?.reason === 'stale-quote'
+                            ? '行情过期未触发'
+                            : monitor?.reason === 'source-failure'
+                              ? '数据源失败'
+                              : monitor?.running
+                                ? '未触发'
+                                : '监控未运行'}
+                    </em>
+                  </span>
                   <button type="button" className={s.alertLink} disabled={busy} aria-label={`删除 ${rule.code} 提醒`} onClick={() => { void removeRule(rule.id) }}>删除</button>
                 </div>
               ))}

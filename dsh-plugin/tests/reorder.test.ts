@@ -65,11 +65,26 @@ describe('reorderStock', () => {
     assert.deepEqual(state.stocks.slice(0, 2), ['sh600001', 'sh600000'])
   })
 
-  it('rejects a target group that does not exist', () => {
+  it('rejects a target group that does not exist without mutating the state', () => {
     const state = baseState()
     addStock(state, 'sh600000')
+    createGroup(state, '银行', 'A')
+    const group = state.groups[0]
+    group.stockCodes = ['sh600000']
     const result = reorderStock(state, 'sh600000', 'no-such-group')
     assert.equal(result.ok, false)
+    assert.deepEqual(group.stockCodes, ['sh600000'])
+  })
+
+  it('rejects an invalid anchor without mutating the state', () => {
+    const state = baseState()
+    addStock(state, 'sh600000')
+    createGroup(state, '银行', 'A')
+    const group = state.groups[0]
+    group.stockCodes = ['sh600000']
+    const result = reorderStock(state, 'sh600000', group.id, 'not-a-code')
+    assert.equal(result.ok, false)
+    assert.deepEqual(group.stockCodes, ['sh600000'])
   })
 
   it('rejects a stock outside the watchlist', () => {

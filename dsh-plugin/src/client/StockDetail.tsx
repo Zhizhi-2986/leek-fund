@@ -1,26 +1,36 @@
 /**
- * Stock detail pane: 「当日数据 | 5分钟K线」 manual dual view.
+ * Stock detail pane: 「当日数据 | K线」 manual dual view.
  *
- * - `daily` view: quote metrics + intraday price-position bar + trade data
- *   (no chart; per the dsh-leek-fund dual-view spec the daily page stays
- *   lightweight — no 分时图).
- * - `kline` view: 5-minute candlestick SVG. Candles, wicks, MA lines, both
- *   axis tick sets and yestclose/limit references all use the single
- *   `priceToY` mapping from `kline-math.ts`, so a bar's true high/low can
- *   never be clipped while a tick at the same price sits inside the plot.
- *   Candle wicks show each bar's true high/low; no extremum labels or
- *   quote-snapshot reconciliation prompts are drawn (per the hide-extremes
- *   spec).
+ * - `daily` view: quote metrics + position P&L + intraday price-position bar +
+ *   trade data (no chart).
+ * - `kline` view: candlestick SVG for 5m/15m/30m/60m/day/week. Candles, wicks,
+ *   MA lines, both axis tick sets, yestclose/limit references and the
+ *   intraday-average line all use the single `priceToY` mapping from
+ *   `kline-math.ts`, so a bar's true high/low can never be clipped while a
+ *   tick at the same price sits inside the plot.
  *
  * The last, still-forming bar is flagged 进行中 based on `bar.completed`
- * (derived server-side from the exchange clock).
+ * (derived server-side from the exchange clock). The 分时均价 line is only
+ * drawn when the source provided turnover; otherwise it is labelled as
+ * unavailable instead of being estimated.
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  DEFAULT_KLINE_PERIOD,
+  KLINE_PERIODS,
+  isIntradayPeriod,
+  klinePeriodLabel,
+  normalizeKlinePeriod,
+  type KlinePeriod,
+} from '../kline-period.js'
 import { marketStatus } from '../market-status.js'
+import { calcPositionMetrics, formatPosition } from '../position.js'
+import { chartColors } from '../preferences.js'
 import { displayPrice, formatPercent } from '../quote.js'
 import {
   barExtremes,
   buildPriceScale,
+  chartAxisRows,
   maSeries,
   priceToY,
   tickDigitsFor,
@@ -28,7 +38,9 @@ import {
   yToPrice,
 } from '../kline-math.js'
 import { DailyPanel } from './DailyPanel.js'
+import { fetchQuoteDetail } from './api.js'
 import { startVisiblePolling } from './visible-polling.js'
+import type { ColorScheme, DisplayPreferences, Position } from './types.js'
 import s from './styles.module.css'
 
 export interface KlineBar {
@@ -41,7 +53,9 @@ export interface KlineBar {
   high: number
   low: number
   volume: number
-  /** Whether the 5-minute bucket has closed (last bar of the day may still be forming). */
+  /** Turnover in 元 when the source provides it. */
+  amount?: number
+  /** Whether the bucket has closed (last bar of the day may still be forming). */
   completed: boolean
 }
 
@@ -77,10 +91,19 @@ export interface StockDetailData {
   return5?: number | null
   return20?: number | null
   time: string
-  /** Latest trading day's bars, ascending (≤ 48). */
-  kline5: KlineBar[]
-  /** Previous days' 5-minute closes (ascending) — MA warmup context. */
+  /** Requested period (older hosts omit it → 5m). */
+  period?: KlinePeriod
+  /** Bars for the requested period. */
+  kline?: KlineBar[]
+  /** 5-minute bars (only populated for the 5m period). */
+  kline5?: KlineBar[]
+  /** Previous days' closes used as MA warmup for intraday periods. */
   klineWarmup?: number[]
+  /** 分时均价（元）；null = 数据源缺少成交额，未计算。 */
+  intradayAverage?: number | null
+  intradayAverageAvailable?: boolean
+  intradayAverageSource?: 'bars' | 'snapshot' | null
+  intradayAverageNote?: string
   ma: {
     ma5: number | null
     ma10: number | null
@@ -102,8 +125,6 @@ export type DetailViewMode = 'daily' | 'kline'
 
 // ── Chart constants & colors ────────────────────────────────────────────
 
-const UP = '#d05d58'
-const DOWN = '#4e9a72'
 const GRAY = '#8a919c'
 const GRID = '#eef1f4'
 const REF = '#b7bdc7'
@@ -146,6 +167,16 @@ function writeDetailView(tabKey: string, mode: DetailViewMode): void {
   }
 }
 
+// ── Client-side per-period detail cache ────────────────────────────────
+// Switching periods shows the last known chart for that period immediately,
+// then refreshes in the background (the host also caches for 30 s).
+const DETAIL_CACHE_TTL_MS = 15_000
+const detailCache = new Map<string, { at: number; detail: StockDetailData }>()
+
+function cacheKey(code: string, period: KlinePeriod): string {
+  return `${code}:${period}`
+}
+
 // ── Small helpers ───────────────────────────────────────────────────────
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -157,10 +188,10 @@ function timeToMinutes(time: string): number {
 }
 
 /**
- * Map a bar's end time to the fixed x axis. Morning owns the left half
- * (9:30–11:30), afternoon the right half (13:00–15:00); the lunch recess is
- * never treated as continuous trading. For valid intraday times this equals
- * the 48-slot position, while missing bars simply leave honest gaps.
+ * Map an intraday bar's end time to the fixed x axis. Morning owns the left
+ * half (9:30–11:30), afternoon the right half (13:00–15:00); the lunch recess
+ * is never treated as continuous trading. For valid intraday times this equals
+ * the slot position, while missing bars simply leave honest gaps.
  */
 function xOfTime(time: string, left: number, right: number): number {
   const minutes = timeToMinutes(time)
@@ -171,6 +202,11 @@ function xOfTime(time: string, left: number, right: number): number {
   }
   const t = clamp((minutes - 780) / 120, 0, 1)
   return left + half + t * half
+}
+
+function xOfIndex(index: number, count: number, left: number, right: number): number {
+  if (count <= 1) return (left + right) / 2
+  return left + (index / (count - 1)) * (right - left)
 }
 
 function fmtPrice(detail: StockDetailData, value: number): string {
@@ -186,6 +222,13 @@ function validPrice(value: number): boolean {
   return Number.isFinite(value) && value > 0
 }
 
+function toneClass(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return ''
+  if (value > 0) return s.up
+  if (value < 0) return s.down
+  return ''
+}
+
 // ── K-line SVG chart ────────────────────────────────────────────────────
 
 interface PlotArea {
@@ -195,28 +238,40 @@ interface PlotArea {
   bottom: number
 }
 
-/** Numeric label with a thin line, drawn beside the right price axis. */
+/** Numeric label with a thin line, drawn just inside the plot's right edge so
+ *  it never collides with the percentage axis labels outside it. */
 function axisReference(y: number, text: string, color: string, plot: PlotArea): string {
   return (
     `<line x1="${plot.left}" x2="${plot.right}" y1="${y.toFixed(2)}" y2="${y.toFixed(2)}" ` +
     `stroke="${color}" stroke-width="1" stroke-dasharray="4 4" opacity="0.85"/>` +
-    `<text x="${plot.right + 6}" y="${(y + 3.5).toFixed(2)}" font-size="10" fill="${color}">${text}</text>`
+    `<text x="${(plot.right - 4).toFixed(2)}" y="${(y + 3.5).toFixed(2)}" text-anchor="end" font-size="10" ` +
+    `fill="${color}" paint-order="stroke" stroke="#fff" stroke-width="3">${text}</text>`
   )
 }
 
-function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
+function KlineChart({
+  detail,
+  colorScheme,
+}: {
+  detail: StockDetailData
+  colorScheme: ColorScheme
+}): JSX.Element {
+  const period = normalizeKlinePeriod(detail.period) ?? DEFAULT_KLINE_PERIOD
+  const intraday = isIntradayPeriod(period)
   const bars = useMemo(
-    () => (Array.isArray(detail.kline5) ? detail.kline5 : []),
-    [detail.kline5]
+    () => (Array.isArray(detail.kline) ? detail.kline : Array.isArray(detail.kline5) ? detail.kline5 : []),
+    [detail.kline, detail.kline5]
   )
   const warmup = useMemo(
-    () => (Array.isArray(detail.klineWarmup) ? detail.klineWarmup : []),
-    [detail.klineWarmup]
+    () => (intraday && Array.isArray(detail.klineWarmup) ? detail.klineWarmup : []),
+    [detail.klineWarmup, intraday]
   )
   const frameRef = useRef<HTMLDivElement | null>(null)
   const [frameWidth, setFrameWidth] = useState(0)
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
   const [hoverY, setHoverY] = useState<number | null>(null)
+  const colors = chartColors(colorScheme)
+  const periodLabel = klinePeriodLabel(period)
 
   // The frame is the single source of truth for the chart's width; the SVG
   // viewBox equals its CSS size (1:1, crisp on Retina), so bars can never
@@ -236,34 +291,41 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
   if (bars.length === 0 || extremes === null) {
     return (
       <div className={s.klineEmpty}>
-        暂无 5 分钟 K 线数据
+        暂无 {periodLabel} K 线数据
         {detail.time ? <span> · 行情时间 {detail.time}</span> : null}
       </div>
     )
   }
 
-  const digits = tickDigitsFor(detail.code, detail.name, bars[bars.length - 1].close)
-  const tick = tickFor(detail.code, detail.name, bars[bars.length - 1].close)
-  const lastClose = bars[bars.length - 1].close
+  const last = bars[bars.length - 1]
+  const tick = tickFor(detail.code, detail.name, last.close)
+  const lastClose = last.close
 
   const W = Math.max(MIN_CHART_W, frameWidth || MIN_CHART_W)
   const H = Math.round(clamp(W * 0.46, 250, 440))
+  // Only the 5-minute 分时 chart shows a percentage axis vs 昨收; other
+  // periods keep that margin for candles instead of leaving it empty.
+  const showPercentAxis = period === '5m' && validPrice(detail.yestclose)
+  const rightPad = showPercentAxis ? PAD.right : 12
   const plot: PlotArea = {
     left: PAD.left,
-    right: W - PAD.right,
+    right: W - rightPad,
     top: PAD.top,
     bottom: H - PAD.bottom,
   }
+  const slotW = (plot.right - plot.left) / Math.max(1, bars.length)
+  const xOfBar = (index: number): number =>
+    intraday ? xOfTime(bars[index].time, plot.left, plot.right) : xOfIndex(index, bars.length, plot.left, plot.right)
 
-  // MA series over 5-minute closes with real previous-day warmup; nulls
+  // MA series over the requested period's closes with real warmup; nulls
   // (window not yet filled) simply skip their segment.
   const allCloses = [...warmup, ...bars.map((bar) => bar.close)]
   const maValues = new Map<number, (number | null)[]>()
   let rawMin = extremes.low
   let rawMax = extremes.high
-  for (const period of MA_PERIODS) {
-    const values = maSeries(allCloses, period).slice(warmup.length)
-    maValues.set(period, values)
+  for (const n of MA_PERIODS) {
+    const values = maSeries(allCloses, n).slice(warmup.length)
+    maValues.set(n, values)
     for (const value of values) {
       if (value !== null && Number.isFinite(value)) {
         rawMin = Math.min(rawMin, value)
@@ -272,64 +334,92 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
     }
   }
 
+  const averageValue = detail.intradayAverage
+  const average = intraday && detail.intradayAverageAvailable === true &&
+    typeof averageValue === 'number' && Number.isFinite(averageValue) && averageValue > 0
+    ? averageValue
+    : null
+  if (average !== null) {
+    rawMin = Math.min(rawMin, average)
+    rawMax = Math.max(rawMax, average)
+  }
+
   const scale = buildPriceScale(rawMin, rawMax, plot.top, plot.bottom, 0.06, tick)
   const yestcloseY = priceToY(detail.yestclose, scale)
-  const lastInProgress = !bars[bars.length - 1].completed
+  const lastInProgress = intraday && !last.completed
   const hovered = hoverIndex !== null && bars[hoverIndex] ? bars[hoverIndex] : null
 
   // ── SVG assembly (string templates keep hot-path rendering cheap) ──────
   let svg = ''
-  const slotW = (plot.right - plot.left) / 48
 
-  // Grid + dual ticks (percent left, price right) — same priceToY mapping.
-  for (let i = 0; i <= 5; i += 1) {
-    const price = scale.max - ((scale.max - scale.min) * i) / 5
-    const y = priceToY(price, scale)
-    const pct = detail.yestclose > 0 ? ((price - detail.yestclose) / detail.yestclose) * 100 : 0
-    const tone = pct > 0.005 ? UP : pct < -0.005 ? DOWN : GRAY
+  // Price is always the left axis. A percentage axis vs 昨收 is only
+  // meaningful for the 5-minute 分时 chart; 15/30/60m and day/week windows
+  // span other reference closes, so they show price only.
+  for (const row of chartAxisRows(scale, 5, detail.yestclose, showPercentAxis)) {
+    const tone = row.percent === null ? '#6b7380' : row.percent > 0.005 ? colors.up : row.percent < -0.005 ? colors.down : GRAY
     svg +=
-      `<line x1="${plot.left}" x2="${plot.right}" y1="${y.toFixed(2)}" y2="${y.toFixed(2)}" ` +
+      `<line x1="${plot.left}" x2="${plot.right}" y1="${row.y.toFixed(2)}" y2="${row.y.toFixed(2)}" ` +
       `stroke="${GRID}" stroke-width="1" stroke-dasharray="3 5"/>` +
-      `<text x="${plot.left - 8}" y="${(y + 3.5).toFixed(2)}" text-anchor="end" font-size="11" fill="${tone}">` +
-      `${formatPercent(pct)}</text>` +
-      `<text x="${plot.right + 8}" y="${(y + 3.5).toFixed(2)}" text-anchor="start" font-size="11" fill="#6b7380">` +
-      `${displayPrice(detail.code, detail.name, price)}</text>`
+      `<text x="${plot.left - 8}" y="${(row.y + 3.5).toFixed(2)}" text-anchor="end" font-size="11" fill="#6b7380">` +
+      `${displayPrice(detail.code, detail.name, row.price)}</text>` +
+      (row.percent === null ? '' :
+        `<text x="${plot.right + 8}" y="${(row.y + 3.5).toFixed(2)}" text-anchor="start" font-size="11" fill="${tone}">` +
+        `${formatPercent(row.percent)}</text>`)
   }
 
-  // References: yestclose zero-axis + limit lines (drawn only when visible).
-  svg += axisReference(yestcloseY, `昨收 ${fmtPrice(detail, detail.yestclose)}`, REF, plot)
-  if (detail.limitUp > 0 && detail.limitUp < scale.max) {
-    svg += axisReference(priceToY(detail.limitUp, scale), `涨停 ${fmtPrice(detail, detail.limitUp)}`, '#c79a3c', plot)
-  }
-  if (detail.limitDown > 0 && detail.limitDown > scale.min) {
-    svg += axisReference(priceToY(detail.limitDown, scale), `跌停 ${fmtPrice(detail, detail.limitDown)}`, '#3f8f76', plot)
+  // Same-day references (昨收 / 涨跌停 / 分时均价) only apply to intraday
+  // windows that hold a single trading day; a day/week series spans many
+  // sessions, where today's reference lines would be misleading.
+  if (intraday) {
+    svg += axisReference(yestcloseY, `昨收 ${fmtPrice(detail, detail.yestclose)}`, REF, plot)
+    if (detail.limitUp > 0 && detail.limitUp < scale.max) {
+      svg += axisReference(priceToY(detail.limitUp, scale), `涨停 ${fmtPrice(detail, detail.limitUp)}`, '#c79a3c', plot)
+    }
+    if (detail.limitDown > 0 && detail.limitDown > scale.min) {
+      svg += axisReference(priceToY(detail.limitDown, scale), `跌停 ${fmtPrice(detail, detail.limitDown)}`, '#3f8f76', plot)
+    }
+    // 分时均价 line: computed from cumulative turnover/volume, never estimated.
+    if (average !== null) {
+      svg += axisReference(priceToY(average, scale), `均价 ${fmtPrice(detail, average)}`, AMBER, plot)
+    }
   }
 
-  // Time axis labels + decorative lunch divider (bars keep their own slots).
-  const xLabels: Array<{ text: string; x: number; anchor: string }> = [
-    { text: '09:30', x: plot.left, anchor: 'start' },
-    { text: '10:30', x: xOfTime('10:30', plot.left, plot.right), anchor: 'middle' },
-    { text: '11:30/13:00', x: (plot.left + plot.right) / 2, anchor: 'middle' },
-    { text: '14:00', x: xOfTime('14:00', plot.left, plot.right), anchor: 'middle' },
-    { text: '15:00', x: plot.right, anchor: 'end' },
-  ]
+  // Time/date axis labels. Intraday keeps the session mapping; day/week use
+  // evenly spaced calendar dates.
+  const xLabels: Array<{ text: string; x: number; anchor: string }> = intraday
+    ? [
+        { text: '09:30', x: plot.left, anchor: 'start' },
+        { text: '10:30', x: xOfTime('10:30', plot.left, plot.right), anchor: 'middle' },
+        { text: '11:30/13:00', x: (plot.left + plot.right) / 2, anchor: 'middle' },
+        { text: '14:00', x: xOfTime('14:00', plot.left, plot.right), anchor: 'middle' },
+        { text: '15:00', x: plot.right, anchor: 'end' },
+      ]
+    : bars.length === 1
+      ? [{ text: bars[0].date, x: (plot.left + plot.right) / 2, anchor: 'middle' }]
+      : [
+          { text: bars[0].date, x: plot.left, anchor: 'start' },
+          { text: bars[Math.floor((bars.length - 1) / 2)].date, x: (plot.left + plot.right) / 2, anchor: 'middle' },
+          { text: last.date, x: plot.right, anchor: 'end' },
+        ]
   for (const label of xLabels) {
     svg +=
       `<text x="${label.x.toFixed(2)}" y="${(H - 8).toFixed(2)}" text-anchor="${label.anchor}" ` +
       `font-size="10" fill="#9aa1ab">${label.text}</text>`
   }
-  svg +=
-    `<line x1="${((plot.left + plot.right) / 2).toFixed(2)}" x2="${((plot.left + plot.right) / 2).toFixed(2)}" ` +
-    `y1="${plot.top}" y2="${plot.bottom}" stroke="${GRID}" stroke-dasharray="2 5"/>`
+  if (intraday) {
+    svg +=
+      `<line x1="${((plot.left + plot.right) / 2).toFixed(2)}" x2="${((plot.left + plot.right) / 2).toFixed(2)}" ` +
+      `y1="${plot.top}" y2="${plot.bottom}" stroke="${GRID}" stroke-dasharray="2 5"/>`
+  }
 
-  // Candles: wick line + body rect, red up / green down.
+  // Candles: wick line + body rect, scheme-colored.
   let wickLines = ''
   let bodyRects = ''
   for (let i = 0; i < bars.length; i += 1) {
     const bar = bars[i]
-    const x = xOfTime(bar.time, plot.left, plot.right)
+    const x = xOfBar(i)
     const up = bar.close >= bar.open
-    const color = up ? UP : DOWN
+    const color = up ? colors.up : colors.down
     const highY = priceToY(bar.high, scale)
     const lowY = priceToY(bar.low, scale)
     const openY = priceToY(bar.open, scale)
@@ -339,33 +429,31 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
       `stroke="${color}" stroke-width="1.3"/>`
     const bodyY = Math.min(openY, closeY)
     const bodyH = Math.max(1, Math.abs(closeY - openY))
-    const bodyW = Math.max(2, Math.min(5.5, slotW * 0.68))
+    const bodyW = Math.max(2, Math.min(intraday ? 5.5 : 9, slotW * 0.68))
     bodyRects +=
       `<rect x="${(x - bodyW / 2).toFixed(2)}" y="${bodyY.toFixed(2)}" width="${bodyW.toFixed(2)}" ` +
       `height="${bodyH.toFixed(2)}" fill="${color}"/>`
   }
   svg += wickLines + bodyRects
 
-  // MA polylines (5-minute SMA with warmup; values are on the same scale).
-  for (const period of MA_PERIODS) {
-    const values = maValues.get(period)!
+  // MA polylines (SMA with warmup; values are on the same scale).
+  for (const n of MA_PERIODS) {
+    const values = maValues.get(n)!
     const points: string[] = []
     for (let i = 0; i < bars.length; i += 1) {
       const value = values[i]
       if (value === null || !Number.isFinite(value)) continue
-      const x = xOfTime(bars[i].time, plot.left, plot.right)
-      points.push(`${x.toFixed(2)},${priceToY(value, scale).toFixed(2)}`)
+      points.push(`${xOfBar(i).toFixed(2)},${priceToY(value, scale).toFixed(2)}`)
     }
     if (points.length > 1) {
-      svg += `<polyline fill="none" stroke="${MA_COLORS[period]}" stroke-width="1.4" opacity="0.92" ` +
+      svg += `<polyline fill="none" stroke="${MA_COLORS[n]}" stroke-width="1.4" opacity="0.92" ` +
         `stroke-linecap="round" stroke-linejoin="round" points="${points.join(' ')}"/>`
     }
   }
 
-  // In-progress marker for the still-forming last bar.
-  if (lastInProgress && bars.length > 0) {
-    const last = bars[bars.length - 1]
-    const x = xOfTime(last.time, plot.left, plot.right)
+  // In-progress marker for the still-forming last intraday bar.
+  if (lastInProgress) {
+    const x = xOfBar(bars.length - 1)
     const y = clamp(priceToY(last.high, scale) - 14, plot.top + 16, plot.bottom - 10)
     svg +=
       `<text x="${x.toFixed(2)}" y="${y.toFixed(2)}" text-anchor="middle" font-size="10" fill="${AMBER}">` +
@@ -375,7 +463,7 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
   // Hover crosshair: vertical line on the nearest bar, horizontal line at
   // the cursor (its reference price comes from the inverse mapping).
   if (hovered && hoverY !== null) {
-    const barX = xOfTime(hovered.time, plot.left, plot.right)
+    const barX = xOfBar(bars.indexOf(hovered))
     const crossColor = 'rgba(90, 110, 140, 0.55)'
     svg +=
       `<line x1="${barX.toFixed(2)}" x2="${barX.toFixed(2)}" y1="${plot.top}" y2="${plot.bottom}" ` +
@@ -385,8 +473,8 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
     const refPrice = yToPrice(hoverY, scale)
     if (Number.isFinite(refPrice)) {
       svg +=
-        `<text x="${(plot.right + 8).toFixed(2)}" y="${(hoverY - 3).toFixed(2)}" ` +
-        `font-size="10" fill="#4d5662" paint-order="stroke" stroke="#fff" stroke-width="3">` +
+        `<text x="${(plot.left - 8).toFixed(2)}" y="${(hoverY - 3).toFixed(2)}" ` +
+        `text-anchor="end" font-size="10" fill="#4d5662" paint-order="stroke" stroke="#fff" stroke-width="3">` +
         `${displayPrice(detail.code, detail.name, refPrice)}</text>`
     }
   }
@@ -400,7 +488,7 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
           height={H}
           viewBox={`0 0 ${W} ${H}`}
           role="img"
-          aria-label={`${detail.name} 5 分钟 K 线`}
+          aria-label={`${detail.name} ${periodLabel} K 线`}
           onMouseMove={(event) => {
             const rect = event.currentTarget.getBoundingClientRect()
             const x = event.clientX - rect.left
@@ -412,9 +500,9 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
             }
             setHoverY(y)
             let nearest = -1
-            let nearestDx = slotW * 0.62
+            let nearestDx = slotW * (intraday ? 0.62 : 0.55)
             for (let i = 0; i < bars.length; i += 1) {
-              const dx = Math.abs(xOfTime(bars[i].time, plot.left, plot.right) - x)
+              const dx = Math.abs(xOfBar(i) - x)
               if (dx < nearestDx) {
                 nearestDx = dx
                 nearest = i
@@ -432,7 +520,7 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
       {hovered ? (
         <div className={s.ohlcChip}>
           <span className={s.ohlcTime}>
-            {hovered.time}
+            {intraday ? hovered.time : hovered.date}
             {hovered.completed ? '' : <span className={s.ohlcLive}> · 进行中</span>}
           </span>
           <span>开 {displayPrice(detail.code, detail.name, hovered.open)}</span>
@@ -443,9 +531,68 @@ function KlineChart({ detail }: { detail: StockDetailData }): JSX.Element {
           <span className={s.ohlcMuted}>最新 {displayPrice(detail.code, detail.name, lastClose)}</span>
         </div>
       ) : (
-        <div className={s.ohlcHint}>悬停蜡烛查看分时 OHLC</div>
+        <div className={s.ohlcHint}>悬停蜡烛查看 OHLC</div>
       )}
     </div>
+  )
+}
+
+// ── Position card (lightweight P&L, privacy-aware) ─────────────────────
+
+function PositionCard({
+  detail,
+  position,
+  privacy,
+}: {
+  detail: StockDetailData
+  position?: Position
+  privacy: boolean
+}): JSX.Element {
+  const metrics = calcPositionMetrics(position, detail.price)
+  const formatted = formatPosition(metrics, detail.code, detail.name, privacy)
+  const tone = metrics ? toneClass(metrics.floatingPnl) : ''
+  return (
+    <section className={s.dailyCard}>
+      <h2 className={s.dailyTitle}>
+        持仓盈亏
+        {privacy ? <span className={s.privacyBadge}>隐私模式</span> : null}
+      </h2>
+      {!position ? (
+        <div className={s.positionHint}>未设置持仓。通过股票行「⋯ → 设置持仓…」录入成本价与数量。</div>
+      ) : !formatted ? (
+        <div className={s.positionHint}>当前价格不可用，暂无法计算市值与浮动盈亏。</div>
+      ) : (
+        <>
+          <div className={s.positionGrid}>
+            <div className={s.positionCell}>
+              <span className={s.metricLabel}>成本价</span>
+              <b>{formatted.costPrice}</b>
+            </div>
+            <div className={s.positionCell}>
+              <span className={s.metricLabel}>持仓数量</span>
+              <b>{formatted.shares}</b>
+            </div>
+            <div className={s.positionCell}>
+              <span className={s.metricLabel}>持仓成本</span>
+              <b>{formatted.cost}</b>
+            </div>
+            <div className={s.positionCell}>
+              <span className={s.metricLabel}>市值</span>
+              <b>{formatted.marketValue}</b>
+            </div>
+            <div className={s.positionCell}>
+              <span className={s.metricLabel}>浮动盈亏</span>
+              <b className={tone}>{formatted.floatingPnl}</b>
+            </div>
+            <div className={s.positionCell}>
+              <span className={s.metricLabel}>盈亏率</span>
+              <b className={tone}>{formatted.floatingPnlPercent}</b>
+            </div>
+          </div>
+          <p className={s.dailyNote}>市值与盈亏按当前价估算，不含手续费与税费，不构成投资建议。</p>
+        </>
+      )}
+    </section>
   )
 }
 
@@ -456,19 +603,34 @@ export function StockDetailPane({
   name,
   tabKey,
   visible,
+  position,
+  preferences,
   onClose,
 }: {
   code: string
   name: string
   tabKey: string
   visible: boolean
+  position?: Position
+  preferences?: Required<DisplayPreferences>
   onClose?: () => void
 }): JSX.Element {
+  const [period, setPeriod] = useState<KlinePeriod>(DEFAULT_KLINE_PERIOD)
   const [detail, setDetail] = useState<StockDetailData | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [view, setView] = useState<DetailViewMode>(() => readDetailView(tabKey))
+  const privacy = preferences?.privacyMode === true
+  const colorScheme: ColorScheme = preferences?.colorScheme ?? 'red-up'
 
   useEffect(() => {
+    // Show the cached chart for this period immediately (when still fresh);
+    // otherwise clear the old period so a mismatch is never rendered.
+    const cached = detailCache.get(cacheKey(code, period))
+    if (cached && Date.now() - cached.at <= DETAIL_CACHE_TTL_MS) {
+      setDetail(cached.detail)
+    } else {
+      setDetail(null)
+    }
     if (!visible) return
     let active = true
     let controller: AbortController | undefined
@@ -478,16 +640,11 @@ export function StockDetailPane({
       const request = new AbortController()
       controller = request
       try {
-        const res = await fetch('/leek-fund/api/quoteDetail', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ code }),
-          signal: request.signal,
-        })
-        const json = (await res.json()) as StockDetailData & { error?: string }
+        const json = await fetchQuoteDetail(code, period, request.signal)
         if (!active || request.signal.aborted) return
-        if (!res.ok || json.error) throw new Error(json.error ?? `HTTP ${res.status}`)
-        setDetail(json)
+        const next = json as unknown as StockDetailData
+        detailCache.set(cacheKey(code, period), { at: Date.now(), detail: next })
+        setDetail(next)
         setError(null)
       } catch (err) {
         if (!active || request.signal.aborted) return
@@ -500,8 +657,14 @@ export function StockDetailPane({
       active = false
       stop()
     }
-  }, [code, visible])
+  }, [code, period, visible])
 
+  // Drop a cached entry after its TTL so the next switch refetches.
+  useEffect(() => {
+    const key = cacheKey(code, period)
+    const cached = detailCache.get(key)
+    if (cached && Date.now() - cached.at > DETAIL_CACHE_TTL_MS) detailCache.delete(key)
+  }, [code, period])
   const switchView = (mode: DetailViewMode): void => {
     setView(mode)
     writeDetailView(tabKey, mode)
@@ -517,6 +680,7 @@ export function StockDetailPane({
   const percent = percentRaw != null && Number.isFinite(percentRaw) ? percentRaw : null
   const priceTone = percent == null ? '' : percent > 0.005 ? ` ${s.toneUp}` : percent < -0.005 ? ` ${s.toneDown}` : ''
   const status = marketStatus(detail?.time ?? '')
+  const activePeriod = detail ? normalizeKlinePeriod(detail.period) ?? period : period
 
   return (
     <div className={s.detailPane}>
@@ -555,7 +719,7 @@ export function StockDetailPane({
             aria-selected={view === 'kline'}
             onClick={() => switchView('kline')}
           >
-            5分钟K线
+            K线
           </button>
         </div>
         {onClose && (
@@ -576,22 +740,63 @@ export function StockDetailPane({
             <span>{status.label}</span>
             {detail.time ? <span className={s.paneStatusTime}>行情时间 {detail.time}</span> : null}
           </div>
+          {error ? (
+            <div className={s.detailStale}>刷新失败，以下为上次数据：{error}</div>
+          ) : null}
           {view === 'daily' ? (
-            <DailyPanel detail={detail} />
+            <>
+              <PositionCard detail={detail} position={position} privacy={privacy} />
+              <DailyPanel detail={detail} />
+            </>
           ) : (
             <>
+              <div className={s.periodRow} role="tablist" aria-label="K线周期">
+                {KLINE_PERIODS.map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    className={s.periodBtn + (activePeriod === item ? ` ${s.active}` : '')}
+                    aria-selected={activePeriod === item}
+                    onClick={() => setPeriod(item)}
+                  >
+                    {klinePeriodLabel(item)}
+                  </button>
+                ))}
+              </div>
               <div className={s.maRow}>
-                {MA_PERIODS.map((period) => (
-                  <span key={period}>
-                    <i style={{ background: MA_COLORS[period] }} />
-                    MA{period}{' '}
-                    <b>{detail.ma?.[`ma${period}` as keyof typeof detail.ma] != null
-                      ? displayPrice(code, name, detail.ma[`ma${period}` as keyof typeof detail.ma] as number)
+                <span className={s.maContext}>MA（{klinePeriodLabel(activePeriod)}）</span>
+                {MA_PERIODS.map((n) => (
+                  <span key={n}>
+                    <i style={{ background: MA_COLORS[n] }} />
+                    MA{n}{' '}
+                    <b>{detail.ma?.[`ma${n}` as keyof typeof detail.ma] != null
+                      ? displayPrice(code, name, detail.ma[`ma${n}` as keyof typeof detail.ma] as number)
                       : '--'}</b>
                   </span>
                 ))}
+                <span
+                  className={s.averageChip}
+                  title={detail.intradayAverageSource === 'snapshot'
+                    ? '按当日累计成交额 / 累计成交量计算（快照）'
+                    : detail.intradayAverageSource === 'bars'
+                      ? '按当日分时柱累计成交额 / 累计成交量计算'
+                      : detail.intradayAverageNote}
+                >
+                  分时均价{' '}
+                  <b>
+                    {isIntradayPeriod(activePeriod)
+                      ? detail.intradayAverageAvailable && detail.intradayAverage != null &&
+                        Number.isFinite(detail.intradayAverage) && detail.intradayAverage > 0
+                        ? `${displayPrice(code, name, detail.intradayAverage)}`
+                        : '不可用'
+                      : '不适用'}
+                  </b>
+                  {isIntradayPeriod(activePeriod) && !detail.intradayAverageAvailable && detail.intradayAverageNote
+                    ? <em className={s.averageNote}>{detail.intradayAverageNote}</em>
+                    : null}
+                </span>
               </div>
-              <KlineChart detail={detail} />
+              <KlineChart detail={detail} colorScheme={colorScheme} />
             </>
           )}
         </>

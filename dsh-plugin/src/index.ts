@@ -10,7 +10,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { handleApiRequest, isTrustedApiRequest, writeJson, type ApiDeps } from './api.js'
-import { alertPath, createAlertStore, startAlertMonitor } from './alerts.js'
+import {
+  alertPath,
+  createAlertStore,
+  startAlertMonitor,
+  type AlertMonitorHandle,
+  type AlertMonitorStatus,
+} from './alerts.js'
 import { createStateStore } from './state.js'
 import { registerTools } from './tools.js'
 
@@ -59,11 +65,37 @@ export function apply(ctx: Context, config: Config) {
   registerTools(ctx, { store, timeoutMs, alerts })
 
   // Owned by the host plugin lifecycle; one timer serves all connected windows.
-  ctx.effect(() => startAlertMonitor(alerts, timeoutMs, (error) => {
-    ctx.logger.error('[leek-fund] alert monitor failed: %s', String(error))
-  }), 'dsh-leek-fund: alert monitor')
+  let monitor: AlertMonitorHandle | undefined
+  ctx.effect(
+    () => {
+      const handle = startAlertMonitor(alerts, timeoutMs, (error) => {
+        ctx.logger.error('[leek-fund] alert monitor failed: %s', String(error))
+      })
+      monitor = handle
+      return () => {
+        handle()
+        if (monitor === handle) monitor = undefined
+      }
+    },
+    'dsh-leek-fund: alert monitor'
+  )
 
-  const deps: ApiDeps = { store, timeoutMs, alerts }
+  const stoppedMonitorStatus: AlertMonitorStatus = {
+    running: false,
+    reason: 'stopped',
+    reasonLabel: '提醒监控未运行',
+    marketOpen: false,
+    ruleCount: 0,
+    triggered: 0,
+    missingCodes: [],
+    staleCodes: [],
+  }
+  const deps: ApiDeps = {
+    store,
+    timeoutMs,
+    alerts,
+    monitor: { getStatus: () => monitor?.getStatus() ?? stoppedMonitorStatus },
+  }
   ctx.effect(
     () =>
       ctx.webServer.register({

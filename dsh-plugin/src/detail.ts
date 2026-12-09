@@ -1,21 +1,57 @@
 /**
- * Stock detail data for the LeekFund tab: daily metrics, 5-minute candles,
- * 5-minute-close SMAs (K-line view) and daily MA5–MA60 over front-adjusted
- * daily closes (daily panel).
+ * Stock detail data for the LeekFund tab: daily metrics, K-line candles
+ * (5m/15m/30m/60m/day/week), period-close SMAs (K-line view) and daily
+ * MA5–MA60 over front-adjusted daily closes (daily panel).
  *
  * Data sources (priority order):
- *   1. Tencent 5-min K-line API (ifzq.gtimg.cn/appstock/app/kline/mkline) —
- *      primary intraday data, includes yestclose / limit-up / limit-down in
- *      one call; a 160-bar window also provides the MA warmup history.
- *   2. Eastmoney (push2his.eastmoney.com, klt=5) — fallback when Tencent is
- *      unavailable or returns empty data.
+ *   1. Tencent K-line APIs — `mkline` for intraday periods (includes
+ *      yestclose / limit-up / limit-down in one call; a 160-bar window also
+ *      provides the MA warmup history) and `fqkline` (前复权) for day/week.
+ *   2. Eastmoney (push2his.eastmoney.com, klt=5/15/30/60/101/102) — fallback
+ *      when Tencent is unavailable or returns empty data.
  */
 import { calcPeriodReturn } from './daily-math.js'
-import type { Quote } from './types.js'
+import {
+  DEFAULT_KLINE_PERIOD,
+  isIntradayPeriod,
+  normalizeKlinePeriod,
+  type KlinePeriod,
+} from './kline-period.js'
+import { calcIntradayAverage } from './kline-math.js'
+import type { ParseResult, Quote } from './types.js'
 
 const TENCENT_MKLINE_URL = 'https://ifzq.gtimg.cn/appstock/app/kline/mkline'
 const TENCENT_DAILY_KLINE_URL = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get'
 const EASTMONEY_KLINE_URL = 'https://push2his.eastmoney.com/api/qt/stock/kline/get'
+
+// K-line period vocabulary lives in a pure shared module so the client can
+// render the selector without importing this host data layer.
+export {
+  DEFAULT_KLINE_PERIOD,
+  KLINE_PERIODS,
+  isIntradayPeriod,
+  klinePeriodLabel,
+  normalizeKlinePeriod,
+  type KlinePeriod,
+} from './kline-period.js'
+
+/** Tencent mkline period segment (`m5`, `m15`, `m30`, `m60`). */
+function tencentIntradaySegment(period: KlinePeriod): string {
+  return period === '15m' ? 'm15' : period === '30m' ? 'm30' : period === '60m' ? 'm60' : 'm5'
+}
+
+/** Eastmoney klt value for each supported period. */
+function eastmoneyKlt(period: KlinePeriod): string {
+  const map: Record<KlinePeriod, string> = {
+    '5m': '5',
+    '15m': '15',
+    '30m': '30',
+    '60m': '60',
+    day: '101',
+    week: '102',
+  }
+  return map[period]
+}
 
 /**
  * How many 5-minute bars to request. A trading day has 48 bars, so 160 covers
@@ -31,6 +67,16 @@ const M5_BAR_COUNT = 160
  */
 const DAILY_BAR_COUNT = 60
 
+/** Day/week chart window (enough for MA60 over the requested period). */
+const LONG_BAR_COUNT = 120
+
+/** Bars requested for one chart period. */
+function barCountFor(period: KlinePeriod): number {
+  if (period === '5m') return M5_BAR_COUNT
+  if (isIntradayPeriod(period)) return M5_BAR_COUNT // 15/30/60m: same history span
+  return LONG_BAR_COUNT
+}
+
 /** One 5-minute candlestick bar. */
 export interface KlineBar {
   /** YYYY-MM-DD */
@@ -43,7 +89,9 @@ export interface KlineBar {
   low: number
   /** Volume in 手 (lots). */
   volume: number
-  /** Whether the 5-minute bucket has closed (the last bar of the day may still be forming). */
+  /** Turnover in 元 when the source provides it (Eastmoney f57); absent otherwise. */
+  amount?: number
+  /** Whether the bucket has closed (the last bar of the day may still be forming). */
   completed: boolean
 }
 
@@ -75,6 +123,21 @@ export interface StockDetail {
   time: string
   /** 5-minute candlestick bars of the latest trading day (≤ 48). */
   kline5: KlineBar[]
+  /** Requested K-line period (defaults to 5m for backward compatibility). */
+  period: KlinePeriod
+  /** Bars for the requested period: latest day for intraday, full window for day/week. */
+  kline: KlineBar[]
+  /**
+   * 分时均价（元）= 当日累计成交额 / 累计成交量。仅在分时柱携带成交额且成交量
+   * 有效时计算；缺失时为 null（客户端显示"不可用"，绝不用估算值伪装）。
+   */
+  intradayAverage: number | null
+  /** 均价是否可用（显式区分 0 与"无数据"）。 */
+  intradayAverageAvailable: boolean
+  /** 均价的数据来源：分时柱累计 / 当日快照累计；null 表示不可用。 */
+  intradayAverageSource: 'bars' | 'snapshot' | null
+  /** 均价不可用的原因（仅在不可用时有值）。 */
+  intradayAverageNote?: string
   /**
    * 5-minute close prices of the days BEFORE the latest trading day
    * (ascending). Used as MA warmup so MA5–MA60 are computed over real
@@ -193,8 +256,11 @@ export interface TencentM5Result {
   volumeRatio: number
 }
 
-export async function fetchTencentM5(code: string, count = M5_BAR_COUNT, timeoutMs = 8000): Promise<TencentM5Result> {
-  const empty: TencentM5Result = {
+/** The same shape serves every intraday period (5/15/30/60m). */
+export type TencentKlineResult = TencentM5Result
+
+function emptyKlineResult(): TencentKlineResult {
+  return {
     bars: [],
     yestclose: 0,
     open: 0,
@@ -207,87 +273,120 @@ export async function fetchTencentM5(code: string, count = M5_BAR_COUNT, timeout
     circulatingMarketCap: 0,
     volumeRatio: 0,
   }
-  if (!/^(sh|sz)\d{6}$/.test(code)) return empty
+}
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+/**
+ * Parse one Tencent mkline payload for `segment` (`m5` / `m15` / `m30` /
+ * `m60`). Returns `parse-failure` for an error envelope or a payload whose
+ * containers changed shape, and `no-data` for a valid envelope with no rows.
+ */
+export function parseTencentKlinePayload(
+  code: string,
+  payload: unknown,
+  segment: 'm5' | 'm15' | 'm30' | 'm60'
+): ParseResult<TencentKlineResult> {
+  const empty = emptyKlineResult()
+  if (!/^(sh|sz)\d{6}$/.test(code)) return { kind: 'no-data', data: empty }
+  const root = asRecord(payload)
+  if (!root) return { kind: 'parse-failure', data: empty, error: '响应不是 JSON 对象' }
+  if (root.code !== 0) {
+    return {
+      kind: 'parse-failure',
+      data: empty,
+      error: `上游返回错误码 ${String(root.code)}${root.msg ? `（${String(root.msg)}）` : ''}`,
+    }
+  }
+  const data = asRecord(root.data)
+  const stockData = data ? asRecord(data[code]) : undefined
+  if (!stockData) return { kind: 'no-data', data: empty }
+
+  // --- Extract metadata from the qt array ---
+  // qt[code] is an array like ["1","贵州茅台","600519","1291.50","1307.88",...]
+  // Zero-based indices (verified against live 2026-11-02 payloads):
+  //   1  name               36  volume (手)
+  //   4  yestclose          37  amount (万元)
+  //   5  open               38  turnover rate (%)
+  //   33 high               44  circulating market cap (亿元)
+  //   34 low                47  limit-up price
+  //  30  time               48  limit-down price
+  //                          49  volume ratio
+  const qt = asRecord(stockData.qt) ?? {}
+  const qtArr = qt[code] as unknown
+  const meta = emptyKlineResult()
+  if (Array.isArray(qtArr) && qtArr.length >= 50) {
+    const fields = qtArr as string[]
+    meta.name = String(fields[1] ?? '')
+    meta.yestclose = Number(fields[4]) || 0
+    meta.open = Number(fields[5]) || 0
+    meta.limitUp = Number(fields[47]) || 0
+    meta.limitDown = Number(fields[48]) || 0
+    meta.volume = Number(fields[36]) || 0
+    meta.amount = (Number(fields[37]) || 0) * 1e4 // 万元 → 元
+    meta.turnoverRate = Number(fields[38]) || 0
+    meta.circulatingMarketCap = (Number(fields[44]) || 0) * 1e8 // 亿元 → 元
+    meta.volumeRatio = Number(fields[49]) || 0
+  }
+
+  // --- Parse intraday bars ---
+  // Each row: [time, open, close, high, low, volume(手), ...]
+  //   time is "YYYYMMDDHHMM" (Tencent) or "YYYY-MM-DD HH:MM" (Eastmoney).
+  // The optional 7th field is not documented across endpoints, so it is NOT
+  // treated as turnover here (分时均价 shows unavailable instead of guessing).
+  const rawBars = stockData[segment]
+  if (rawBars === undefined) {
+    return { kind: 'no-data', data: meta, error: `响应缺少 ${segment} 数组` }
+  }
+  if (!Array.isArray(rawBars)) {
+    return { kind: 'parse-failure', data: meta, error: `${segment} 字段不是数组（格式可能已变更）` }
+  }
+  const bars: KlineBar[] = []
+  for (const raw of rawBars) {
+    if (!Array.isArray(raw) || raw.length < 6) continue
+    const parsed = normalizeKlineTime(String(raw[0] ?? ''))
+    const openValue = Number(raw[1]) || 0
+    const closeValue = Number(raw[2]) || 0
+    const highValue = Number(raw[3]) || 0
+    const lowValue = Number(raw[4]) || 0
+    if (!parsed || openValue <= 0 || closeValue <= 0 || highValue <= 0 || lowValue <= 0) continue
+    bars.push({
+      date: parsed.date,
+      time: parsed.time,
+      open: openValue,
+      close: closeValue,
+      high: highValue,
+      low: lowValue,
+      volume: Number(raw[5]) || 0,
+      // Placeholder: `withCompletion` re-derives this against the exchange clock.
+      completed: true,
+    })
+  }
+  if (bars.length === 0) {
+    return {
+      kind: rawBars.length === 0 ? 'no-data' : 'parse-failure',
+      data: meta,
+      error: rawBars.length === 0 ? undefined : `${segment} 行均不符合时间/价格格式`,
+    }
+  }
+  return { kind: 'ok', data: { ...meta, bars } }
+}
+
+export async function fetchTencentM5(code: string, count = M5_BAR_COUNT, timeoutMs = 8000): Promise<TencentM5Result> {
+  if (!/^(sh|sz)\d{6}$/.test(code)) return emptyKlineResult()
   try {
-    const payload = (await fetchJson(
+    const payload: unknown = await fetchJson(
       `${TENCENT_MKLINE_URL}?param=${code},m5,,${count}`,
       timeoutMs,
       { Referer: 'https://gu.qq.com/' }
-    )) as Record<string, unknown>
-
-    if ((payload as { code?: number }).code !== 0) return empty
-    const stockData = ((payload as { data?: Record<string, unknown> }).data ?? {})[code] as
-      | Record<string, unknown>
-      | undefined
-    if (!stockData) return empty
-
-    // --- Extract metadata from the qt array ---
-    // qt[code] is an array like ["1","贵州茅台","600519","1291.50","1307.88",...]
-    // Zero-based indices (verified against live 2026-11-02 payloads):
-    //   1  name               36  volume (手)
-    //   4  yestclose          37  amount (万元)
-    //   5  open               38  turnover rate (%)
-    //   33 high               44  circulating market cap (亿元)
-    //   34 low                47  limit-up price
-    //  30  time               48  limit-down price
-    //                          49  volume ratio
-    const qt = (stockData.qt as Record<string, unknown>) ?? {}
-    const qtArr = qt[code] as string[] | undefined
-    let yestclose = 0
-    let open = 0
-    let limitUp = 0
-    let limitDown = 0
-    let name = ''
-    let volume = 0
-    let amount = 0
-    let turnoverRate = 0
-    let circulatingMarketCap = 0
-    let volumeRatio = 0
-    if (Array.isArray(qtArr) && qtArr.length >= 50) {
-      name = qtArr[1] ?? ''
-      yestclose = Number(qtArr[4]) || 0
-      open = Number(qtArr[5]) || 0
-      limitUp = Number(qtArr[47]) || 0
-      limitDown = Number(qtArr[48]) || 0
-      volume = Number(qtArr[36]) || 0
-      amount = (Number(qtArr[37]) || 0) * 1e4 // 万元 → 元
-      turnoverRate = Number(qtArr[38]) || 0
-      circulatingMarketCap = (Number(qtArr[44]) || 0) * 1e8 // 亿元 → 元
-      volumeRatio = Number(qtArr[49]) || 0
-    }
-
-    // --- Parse m5 bars ---
-    // Each row: [time, open, close, high, low, volume(手), ...]
-    //   time is "YYYYMMDDHHMM" (Tencent) or "YYYY-MM-DD HH:MM" (Eastmoney).
-    const rawBars = stockData.m5 as unknown[] | undefined
-    const bars: KlineBar[] = []
-    if (Array.isArray(rawBars)) {
-      for (const raw of rawBars) {
-        if (!Array.isArray(raw) || raw.length < 6) continue
-        const parsed = normalizeKlineTime(String(raw[0] ?? ''))
-        const openValue = Number(raw[1]) || 0
-        const closeValue = Number(raw[2]) || 0
-        const highValue = Number(raw[3]) || 0
-        const lowValue = Number(raw[4]) || 0
-        if (!parsed || openValue <= 0 || closeValue <= 0 || highValue <= 0 || lowValue <= 0) continue
-        bars.push({
-          date: parsed.date,
-          time: parsed.time,
-          open: openValue,
-          close: closeValue,
-          high: highValue,
-          low: lowValue,
-          volume: Number(raw[5]) || 0,
-          // Placeholder: `withCompletion` re-derives this against the exchange clock.
-          completed: true,
-        })
-      }
-    }
-
-    return { bars, yestclose, open, limitUp, limitDown, name, volume, amount, turnoverRate, circulatingMarketCap, volumeRatio }
+    )
+    return parseTencentKlinePayload(code, payload, 'm5').data
   } catch {
-    return empty
+    return emptyKlineResult()
   }
 }
 
@@ -306,31 +405,231 @@ export async function fetchTencentM5(code: string, count = M5_BAR_COUNT, timeout
 export async function fetchDailyKline(code: string, count = DAILY_BAR_COUNT, timeoutMs = 8000): Promise<DailyBar[]> {
   if (!/^(sh|sz)\d{6}$/.test(code)) return []
   try {
-    const payload = (await fetchJson(
+    const payload: unknown = await fetchJson(
       `${TENCENT_DAILY_KLINE_URL}?param=${code},day,,,${count},qfq`,
       timeoutMs,
       { Referer: 'https://gu.qq.com/' }
-    )) as Record<string, unknown>
-    if ((payload as { code?: number }).code !== 0) return []
-    const stockData = ((payload as { data?: Record<string, unknown> }).data ?? {})[code] as
-      | Record<string, unknown>
-      | undefined
-    if (!stockData) return []
-    // 前复权列名 qfqday；部分标的无复权数据时退回原始 day 列。
-    const rows = Array.isArray(stockData.qfqday)
-      ? stockData.qfqday
-      : Array.isArray(stockData.day)
-        ? stockData.day
-        : []
-    const bars = parseTencentDailyRows(rows)
-    if (bars.length > 0) return bars
+    )
+    const bars = parseTencentFqklinePayload(code, payload, 'day').data
+    if (bars.length > 0) return bars.map(({ date, close, high, low }) => ({ date, close, high, low }))
   } catch {
     // Fall through to the Eastmoney fallback.
   }
   return fetchEastmoneyDaily(code, count, timeoutMs)
 }
 
-// ── Fallback: Eastmoney 5-min K-line API ────────────────────────────────
+// ── Multi-period K-line (5m / 15m / 30m / 60m / day / week) ──────────────
+
+/**
+ * Parse Tencent's 前复权 daily/weekly series (`fqkline`).
+ * Rows: [date, open, close, high, low, volume(手), …] ascending.
+ * Intraday rows do not carry turnover, so `amount` is left undefined.
+ */
+export function parseTencentFqklinePayload(
+  code: string,
+  payload: unknown,
+  period: 'day' | 'week'
+): ParseResult<KlineBar[]> {
+  if (!/^(sh|sz)\d{6}$/.test(code)) return { kind: 'no-data', data: [] }
+  const root = asRecord(payload)
+  if (!root) return { kind: 'parse-failure', data: [], error: '响应不是 JSON 对象' }
+  if (root.code !== 0) {
+    return {
+      kind: 'parse-failure',
+      data: [],
+      error: `上游返回错误码 ${String(root.code)}${root.msg ? `（${String(root.msg)}）` : ''}`,
+    }
+  }
+  const data = asRecord(root.data)
+  const stockData = data ? asRecord(data[code]) : undefined
+  if (!stockData) return { kind: 'no-data', data: [] }
+  const adjustedKey = `qfq${period}` // qfqday / qfqweek
+  const rawRows = Array.isArray(stockData[adjustedKey])
+    ? stockData[adjustedKey]
+    : Array.isArray(stockData[period])
+      ? stockData[period]
+      : undefined
+  if (!Array.isArray(rawRows)) {
+    return {
+      kind: 'parse-failure',
+      data: [],
+      error: `响应缺少 ${adjustedKey}/${period} 数组（字段可能已变更）`,
+    }
+  }
+  const bars: KlineBar[] = []
+  for (const raw of rawRows) {
+    if (!Array.isArray(raw) || raw.length < 6) continue
+    const date = String(raw[0] ?? '')
+    const open = Number(raw[1]) || 0
+    const close = Number(raw[2]) || 0
+    const high = Number(raw[3]) || 0
+    const low = Number(raw[4]) || 0
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || open <= 0 || close <= 0 || high <= 0 || low <= 0) continue
+    bars.push({
+      date,
+      time: '15:00',
+      open,
+      close,
+      high,
+      low,
+      volume: Number(raw[5]) || 0,
+      completed: true,
+    })
+  }
+  if (bars.length === 0) {
+    return {
+      kind: rawRows.length === 0 ? 'no-data' : 'parse-failure',
+      data: [],
+      error: rawRows.length === 0 ? undefined : `${period} K 线行均不符合日期/价格格式`,
+    }
+  }
+  return { kind: 'ok', data: bars }
+}
+
+/**
+ * Parse one Eastmoney kline payload (all `klt` values share the line format).
+ * Lines: date[,time],open,close,high,low,volume(手),amount(元),…
+ */
+export function parseEastmoneyKlinePayload(
+  payload: unknown,
+  period: KlinePeriod
+): ParseResult<KlineBar[]> {
+  const data = asRecord(asRecord(payload)?.data)
+  if (!data || !Array.isArray(data.klines)) {
+    return {
+      kind: 'parse-failure',
+      data: [],
+      error: '响应缺少 data.klines 数组（字段可能已变更或为错误响应）',
+    }
+  }
+  const lines = data.klines as unknown[]
+  if (lines.length === 0) return { kind: 'no-data', data: [] }
+  const intraday = isIntradayPeriod(period)
+  const bars: KlineBar[] = []
+  for (const raw of lines) {
+    if (typeof raw !== 'string') continue
+    const parts = raw.split(',')
+    if (parts.length < 7) continue
+    let date: string
+    let time: string
+    if (intraday) {
+      const parsed = normalizeKlineTime(parts[0])
+      if (!parsed) continue
+      date = parsed.date
+      time = parsed.time
+    } else {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(parts[0])) continue
+      date = parts[0]
+      time = '15:00'
+    }
+    const open = Number(parts[1]) || 0
+    const close = Number(parts[2]) || 0
+    const high = Number(parts[3]) || 0
+    const low = Number(parts[4]) || 0
+    if (open <= 0 || close <= 0 || high <= 0 || low <= 0) continue
+    const amount = Number(parts[6])
+    bars.push({
+      date,
+      time,
+      open,
+      close,
+      high,
+      low,
+      volume: Number(parts[5]) || 0,
+      // fields2 f57 is turnover in 元; absent/invalid values stay undefined.
+      ...(Number.isFinite(amount) && amount > 0 ? { amount } : {}),
+      completed: true,
+    })
+  }
+  if (bars.length === 0) {
+    return { kind: 'parse-failure', data: [], error: 'K 线行均不符合日期/价格格式' }
+  }
+  return { kind: 'ok', data: bars }
+}
+
+export interface TencentKlineSeries {
+  bars: KlineBar[]
+  /** Daily trading metadata (only intraday mkline payloads carry `qt`). */
+  meta: TencentKlineResult
+}
+
+/** Fetch one Tencent series; failures degrade to an empty series. */
+export async function fetchTencentKlineSeries(
+  code: string,
+  period: KlinePeriod,
+  count = barCountFor(period),
+  timeoutMs = 8000
+): Promise<TencentKlineSeries> {
+  if (!/^(sh|sz)\d{6}$/.test(code)) return { bars: [], meta: emptyKlineResult() }
+  if (isIntradayPeriod(period)) {
+    const segment = tencentIntradaySegment(period) as 'm5' | 'm15' | 'm30' | 'm60'
+    try {
+      const payload: unknown = await fetchJson(
+        `${TENCENT_MKLINE_URL}?param=${code},${segment},,${count}`,
+        timeoutMs,
+        { Referer: 'https://gu.qq.com/' }
+      )
+      const parsed = parseTencentKlinePayload(code, payload, segment)
+      return { bars: parsed.data.bars, meta: parsed.data }
+    } catch {
+      return { bars: [], meta: emptyKlineResult() }
+    }
+  }
+  try {
+    const payload: unknown = await fetchJson(
+      `${TENCENT_DAILY_KLINE_URL}?param=${code},${period},,,${count},qfq`,
+      timeoutMs,
+      { Referer: 'https://gu.qq.com/' }
+    )
+    return { bars: parseTencentFqklinePayload(code, payload, period).data, meta: emptyKlineResult() }
+  } catch {
+    return { bars: [], meta: emptyKlineResult() }
+  }
+}
+
+/** Fetch one Eastmoney series (klt=5/15/30/60/101/102, 前复权). */
+export async function fetchEastmoneyKline(
+  code: string,
+  period: KlinePeriod,
+  count = barCountFor(period),
+  timeoutMs = 8000
+): Promise<KlineBar[]> {
+  if (!/^(sh|sz)\d{6}$/.test(code)) return []
+  try {
+    const url = new URL(EASTMONEY_KLINE_URL)
+    url.searchParams.set('secid', eastmoneySecid(code))
+    url.searchParams.set('fields1', 'f1,f2,f3,f4,f5,f6')
+    url.searchParams.set('fields2', 'f51,f52,f53,f54,f55,f56,f57,f58')
+    url.searchParams.set('klt', eastmoneyKlt(period))
+    url.searchParams.set('fqt', '1')
+    url.searchParams.set('beg', '0')
+    url.searchParams.set('end', '20500101')
+    url.searchParams.set('lmt', String(count))
+    const payload: unknown = await fetchJson(url.toString(), timeoutMs, {
+      Referer: 'http://quote.eastmoney.com/',
+    })
+    return parseEastmoneyKlinePayload(payload, period).data
+  } catch {
+    return []
+  }
+}
+
+/** Tencent series first, Eastmoney as fallback; empty when both fail. */
+export async function fetchKlineSeries(
+  code: string,
+  period: KlinePeriod,
+  count = barCountFor(period),
+  timeoutMs = 8000
+): Promise<{ bars: KlineBar[]; meta: TencentKlineResult }> {
+  const tencent = await fetchTencentKlineSeries(code, period, count, timeoutMs)
+  if (tencent.bars.length > 0) return tencent
+  return {
+    bars: await fetchEastmoneyKline(code, period, count, timeoutMs),
+    meta: tencent.meta,
+  }
+}
+
+// ── Fallback: Eastmoney K-line API ──────────────────────────────────────
 
 function eastmoneySecid(code: string): string {
   const digits = code.slice(2)
@@ -342,47 +641,7 @@ function eastmoneySecid(code: string): string {
  * Used as fallback when the Tencent API is unavailable.
  */
 export async function fetchEastmoneyM5(code: string, count = M5_BAR_COUNT, timeoutMs = 8000): Promise<KlineBar[]> {
-  if (!/^(sh|sz)\d{6}$/.test(code)) return []
-  const url = new URL(EASTMONEY_KLINE_URL)
-  url.searchParams.set('secid', eastmoneySecid(code))
-  url.searchParams.set('fields1', 'f1,f2,f3,f4,f5,f6')
-  url.searchParams.set('fields2', 'f51,f52,f53,f54,f55,f56,f57,f58')
-  url.searchParams.set('klt', '5')
-  url.searchParams.set('fqt', '1')
-  url.searchParams.set('beg', '0')
-  url.searchParams.set('end', '20500101')
-  url.searchParams.set('lmt', String(count))
-  const payload = (await fetchJson(url.toString(), timeoutMs, {
-    Referer: 'http://quote.eastmoney.com/',
-  })) as { data?: { klines?: string[] } }
-  const klines = payload.data?.klines
-  if (!Array.isArray(klines)) return []
-
-  const bars: KlineBar[] = []
-  for (const line of klines) {
-    // Eastmoney kline format (fields2=f51,f52,f53,f54,f55,f56,f57,f58):
-    //   date,open,close,high,low,volume(手),amount(元),...
-    const parts = line.split(',')
-    if (parts.length < 7) continue
-    const parsed = normalizeKlineTime(parts[0])
-    const open = Number(parts[1]) || 0
-    const close = Number(parts[2]) || 0
-    const high = Number(parts[3]) || 0
-    const low = Number(parts[4]) || 0
-    if (!parsed || open <= 0 || close <= 0 || high <= 0 || low <= 0) continue
-    bars.push({
-      date: parsed.date,
-      time: parsed.time,
-      open,
-      close,
-      high,
-      low,
-      volume: Number(parts[5]) || 0,
-      // Placeholder: `withCompletion` re-derives this against the exchange clock.
-      completed: true,
-    })
-  }
-  return bars
+  return fetchEastmoneyKline(code, '5m', count, timeoutMs)
 }
 
 /**
@@ -390,21 +649,8 @@ export async function fetchEastmoneyM5(code: string, count = M5_BAR_COUNT, timeo
  * Fallback used when the Tencent fqkline endpoint is unavailable.
  */
 async function fetchEastmoneyDaily(code: string, count: number, timeoutMs: number): Promise<DailyBar[]> {
-  const url = new URL(EASTMONEY_KLINE_URL)
-  url.searchParams.set('secid', eastmoneySecid(code))
-  url.searchParams.set('fields1', 'f1,f2,f3,f4,f5,f6')
-  url.searchParams.set('fields2', 'f51,f52,f53,f54,f55,f56,f57,f58')
-  url.searchParams.set('klt', '101')
-  url.searchParams.set('fqt', '1')
-  url.searchParams.set('beg', '0')
-  url.searchParams.set('end', '20500101')
-  url.searchParams.set('lmt', String(count))
-  const payload = (await fetchJson(url.toString(), timeoutMs, {
-    Referer: 'http://quote.eastmoney.com/',
-  })) as { data?: { klines?: string[] } }
-  const klines = payload.data?.klines
-  if (!Array.isArray(klines)) return []
-  return parseEastmoneyDailyLines(klines)
+  const bars = await fetchEastmoneyKline(code, 'day', count, timeoutMs)
+  return bars.map(({ date, close, high, low }) => ({ date, close, high, low }))
 }
 
 // ── Utility helpers ────────────────────────────────────────────────────
@@ -569,77 +815,71 @@ export function calcMA(closes: number[], period: number): number | null {
  * Assemble the full detail for one stock code.
  *
  * Priority:
- *   1. Tencent 5-min K-line API — returns bars + daily trading data
- *      (volume / amount / turnover / market cap / volume ratio / limits /
- *      preclose) in a single HTTP call. Falls back to Eastmoney bars + the
- *      old qt.gtimg.cn realtime quote when empty.
- *   2. The external `quote` (from Sina live quote) is used *only* as a
- *      fallback for name / yestclose / high / low when Tencent provides
- *      neither.
+ *   1. Tencent K-line API for the requested period (default 5m) — intraday
+ *      payloads also carry the daily trading data (volume / amount / turnover /
+ *      market cap / volume ratio / limits / preclose) in one HTTP call.
+ *      Falls back to Eastmoney bars + the old qt.gtimg.cn realtime quote.
+ *   2. The external `quote` (from the Sina live quote) is used *only* as a
+ *      fallback for name / yestclose / high / low when the K-line source
+ *      provides neither.
+ *
+ * `options.period` selects 5m/15m/30m/60m/day/week; an unknown value falls
+ * back to the documented 5-minute default. Daily reference prices, returns and
+ * dailyMAs always use the (independent) daily K-line window.
  */
 export async function fetchStockDetail(
   code: string,
   quote: Quote | undefined,
-  timeoutMs = 8000
+  timeoutMs = 8000,
+  options: { period?: KlinePeriod | string; now?: number } = {}
 ): Promise<StockDetail> {
+  const period = normalizeKlinePeriod(options.period) ?? DEFAULT_KLINE_PERIOD
+  const count = barCountFor(period)
   // Daily K-line is an independent supplement (reference prices); never block
-  // the main 5-min path on it — a failure degrades to zero values.
+  // the requested-period path on it — a failure degrades to zero values.
   const [tencent, daily] = await Promise.all([
-    fetchTencentM5(code, M5_BAR_COUNT, timeoutMs),
+    fetchTencentKlineSeries(code, period, count, timeoutMs),
     fetchDailyKline(code, DAILY_BAR_COUNT, timeoutMs).catch(() => [] as DailyBar[]),
   ])
-  let bars: KlineBar[]
-  let yestclose: number
-  let limitUp: number
-  let limitDown: number
-  let name: string
-  let extras: TradingExtras
-
-  if (tencent.bars.length > 0) {
-    // Tencent has data — use it (its qt metadata carries the trading data).
-    bars = tencent.bars
-    yestclose = tencent.yestclose
-    limitUp = tencent.limitUp
-    limitDown = tencent.limitDown
-    name = tencent.name
-    extras = {
-      volume: tencent.volume,
-      amount: tencent.amount,
-      turnoverRate: tencent.turnoverRate,
-      circulatingMarketCap: tencent.circulatingMarketCap,
-      volumeRatio: tencent.volumeRatio,
-    }
-  } else {
-    // Tencent failed or returned empty — fall back to Eastmoney bars and
-    // fetch the realtime quote (limits + trading data) via qt.gtimg.cn.
-    const [emBars, qtQuote] = await Promise.all([
-      fetchEastmoneyM5(code, M5_BAR_COUNT, timeoutMs).catch(() => [] as KlineBar[]),
-      fetchQtRealtime(code, timeoutMs),
-    ])
-    bars = emBars
-    yestclose = quote?.yestclose ?? 0
-    limitUp = qtQuote.limitUp
-    limitDown = qtQuote.limitDown
-    name = quote?.name ?? ''
-    extras = qtQuote.extras
+  let bars = tencent.bars
+  let meta = tencent.meta
+  if (bars.length === 0) {
+    // Tencent failed or returned empty — fall back to Eastmoney bars.
+    bars = await fetchEastmoneyKline(code, period, count, timeoutMs).catch(() => [] as KlineBar[])
   }
 
-  // The intraday chart only shows the latest trading day's 5-min bars; the
-  // days before it are the MA warmup (5-minute closes, ascending).
-  const kline5 = withCompletion(barsForLatestDate(bars), quote?.time ?? '')
-  const warmupCloses = bars
-    .filter((bar) => bar.date !== kline5.at(-1)?.date)
-    .map((bar) => bar.close)
-  const latest = kline5.at(-1)?.close ?? quote?.price ?? 0
+  // Realtime trading extras (limits / turnover / market cap / volume ratio)
+  // are missing on daily/weekly fqkline payloads and on empty intraday ones.
+  let qtQuote: Awaited<ReturnType<typeof fetchQtRealtime>> | undefined
+  if (meta.volume <= 0 && meta.amount <= 0) {
+    qtQuote = await fetchQtRealtime(code, timeoutMs)
+  }
+  const extras: TradingExtras = {
+    volume: meta.volume || qtQuote?.extras.volume || 0,
+    amount: meta.amount || qtQuote?.extras.amount || 0,
+    turnoverRate: meta.turnoverRate || qtQuote?.extras.turnoverRate || 0,
+    circulatingMarketCap: meta.circulatingMarketCap || qtQuote?.extras.circulatingMarketCap || 0,
+    volumeRatio: meta.volumeRatio || qtQuote?.extras.volumeRatio || 0,
+  }
+
+  // Intraday charts show the latest trading day only; earlier bars are MA
+  // warmup. Day/week series are used whole (index-based x axis on the client).
+  const periodBars = isIntradayPeriod(period)
+    ? withCompletion(barsForLatestDate(bars), quote?.time ?? '')
+    : bars
+  const warmupCloses = isIntradayPeriod(period)
+    ? bars.filter((bar) => bar.date !== periodBars.at(-1)?.date).map((bar) => bar.close)
+    : []
+  const latest = periodBars.at(-1)?.close ?? quote?.price ?? 0
   const currentQuotePrice = quote && quote.available && Number.isFinite(quote.price) && quote.price > 0
     ? quote.price
     : latest
-  const closes = [...warmupCloses, ...kline5.map((bar) => bar.close)]
+  const closes = [...warmupCloses, ...periodBars.map((bar) => bar.close)]
 
   // For a quote timestamped today, compare its live price with closes before
   // today's daily bar. Outside today's quote session, use the latest daily
   // close as P_t and exclude that bar from the prior-close window.
-  const currentDate = chinaDateString()
+  const currentDate = chinaDateString(options.now)
   const quoteDate = quote?.time.slice(0, 10) ?? ''
   const hasCurrentQuote = currentQuotePrice > 0 && quoteDate === currentDate
   const latestDaily = daily.at(-1)
@@ -663,37 +903,80 @@ export async function fetchStockDetail(
     ma60: calcMA(dailyCloses, 60),
   }
 
-  // High/low: prefer Sina quote (reflects day's true range), fall back to
-  // the 5-min K-line range.
-  const highs = kline5.map((bar) => bar.high)
-  const lows = kline5.map((bar) => bar.low)
+  // High/low: prefer the Sina quote (reflects the day's true range), fall back
+  // to today's intraday bars. Day/week bars are NOT today's range.
+  const todayBars = isIntradayPeriod(period) ? periodBars : []
+  const highs = todayBars.map((bar) => bar.high)
+  const lows = todayBars.map((bar) => bar.low)
   const snapshotHigh = quote?.available && Number.isFinite(quote.high) && quote.high > 0 ? quote.high : 0
   const snapshotLow = quote?.available && Number.isFinite(quote.low) && quote.low > 0 ? quote.low : 0
   const high = snapshotHigh || (highs.length > 0 ? Math.max(...highs) : 0)
   const low = snapshotLow || (lows.length > 0 ? Math.min(...lows) : 0)
 
   // 成交量: prefer the realtime snapshot figure (includes auction prints);
-  // fall back to the sum of today's 5-minute bars when the snapshot lacks it.
+  // fall back to the sum of today's intraday bars when the snapshot lacks it.
+  // For day/week series only a bar dated today can stand in for today's volume.
   const hasSnapshotVolume = Number.isFinite(extras.volume) && extras.volume > 0
   const volumeFromBars = !hasSnapshotVolume
-  const volume = hasSnapshotVolume ? extras.volume : kline5.reduce((sum, bar) => sum + bar.volume, 0)
+  const lastBar = periodBars.at(-1)
+  const volume = hasSnapshotVolume
+    ? extras.volume
+    : isIntradayPeriod(period)
+      ? todayBars.reduce((sum, bar) => sum + bar.volume, 0)
+      : lastBar && lastBar.date === currentDate
+        ? lastBar.volume
+        : 0
 
-  const refs = referencePrices(daily, chinaDateString())
+  // 分时均价: cumulative turnover / cumulative volume. Preferred source is
+  // today's intraday bars; when those lack turnover, the same-day snapshot
+  // totals (Tencent qt / fallback quote) are used and reported as such. Never
+  // estimated — null with a note when neither source carries turnover.
+  let intradayAverage: number | null = null
+  let intradayAverageSource: 'bars' | 'snapshot' | null = null
+  let intradayAverageNote: string | undefined
+  if (isIntradayPeriod(period)) {
+    const fromBars = calcIntradayAverage(todayBars)
+    if (fromBars !== null) {
+      intradayAverage = fromBars
+      intradayAverageSource = 'bars'
+    } else if (extras.amount > 0 && extras.volume > 0) {
+      const fromSnapshot = extras.amount / (extras.volume * 100)
+      if (Number.isFinite(fromSnapshot) && fromSnapshot > 0) {
+        intradayAverage = fromSnapshot
+        intradayAverageSource = 'snapshot'
+      }
+    }
+    if (intradayAverage === null) {
+      intradayAverageNote = todayBars.length === 0
+        ? '无分时数据，无法计算均价'
+        : '数据源未提供分时成交额，无法计算均价'
+    }
+  } else {
+    intradayAverageNote = '日/周 K 线不提供分时均价'
+  }
+
+  const refs = referencePrices(daily, currentDate)
 
   return {
     code,
-    name: name || quote?.name || code,
+    name: meta.name || quote?.name || code,
     price: currentQuotePrice,
-    open: tencent.open || quote?.open || 0,
+    open: meta.open || quote?.open || 0,
     high,
     low,
     snapshotHigh,
     snapshotLow,
-    yestclose,
-    limitUp,
-    limitDown,
+    yestclose: meta.yestclose || quote?.yestclose || 0,
+    limitUp: meta.limitUp || qtQuote?.limitUp || 0,
+    limitDown: meta.limitDown || qtQuote?.limitDown || 0,
     time: quote?.time ?? '',
-    kline5,
+    kline5: period === '5m' ? periodBars : [],
+    period,
+    kline: periodBars,
+    intradayAverage,
+    intradayAverageAvailable: intradayAverage !== null,
+    intradayAverageSource,
+    intradayAverageNote,
     klineWarmup: warmupCloses,
     ma: {
       ma5: calcMA(closes, 5),

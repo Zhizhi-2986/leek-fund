@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LeekFund 行情</title>
+<style>
+:root{color-scheme:light dark;--bg:Canvas;--fg:CanvasText;--muted:color-mix(in srgb,currentColor 56%,transparent);--line:color-mix(in srgb,currentColor 13%,transparent);--up:#e95050;--down:#17b26a;--flat:#8a94a6;--accent:#3f7cff;--card:color-mix(in srgb,currentColor 5%,transparent)}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font:13px/1.45 ui-sans-serif,system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh}
+button,input{font:inherit;color:inherit}
+button{background:transparent;border:1px solid var(--line);border-radius:7px;padding:6px 10px;cursor:pointer}
+button:hover{border-color:currentColor}
+button:disabled{opacity:.5;cursor:default}
+input{background:transparent;border:1px solid var(--line);border-radius:7px;padding:7px 10px;outline:none;min-width:0}
+input:focus{border-color:var(--accent)}
+.up{color:var(--up)}.down{color:var(--down)}.flat{color:var(--flat)}
+.muted{color:var(--muted)}
+header{position:sticky;top:0;z-index:5;backdrop-filter:blur(10px);background:color-mix(in srgb,var(--bg) 82%,transparent);border-bottom:1px solid var(--line);padding:10px 14px;display:flex;align-items:center;gap:10px}
+header h1{font-size:15px;margin:0;font-weight:700;letter-spacing:.02em}
+header .sub{color:var(--muted);font-size:11px}
+header .grow{flex:1}
+.icon-btn{border:0;padding:5px 8px;border-radius:6px;font-size:12px}
+.icon-btn:hover{border:0;background:var(--card)}
+.toolbar{display:flex;gap:8px;padding:10px 14px;flex-wrap:wrap}
+.toolbar form{display:flex;gap:8px;flex:1;min-width:200px}
+.toolbar form input{flex:1}
+.toolbar form button{flex-shrink:0}
+#message{min-height:1.4em;padding:0 14px;color:var(--up);font-size:12px}
+#message:empty{display:none}
+/* Index ticker */
+#ticker{display:flex;gap:8px;overflow-x:auto;padding:8px 14px;scrollbar-width:thin}
+.ti{flex-shrink:0;display:flex;flex-direction:column;gap:2px;border:1px solid var(--line);border-radius:9px;padding:7px 11px;min-width:96px;background:var(--card)}
+.ti .n{font-size:11px;color:var(--muted);white-space:nowrap}
+.ti .p{font-weight:700;font-variant-numeric:tabular-nums;font-size:13px}
+.ti .c{font-size:11px;font-variant-numeric:tabular-nums}
+/* Group sections */
+#groups{padding:0 14px 40px;max-width:1120px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+section.group{background:var(--card);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+section.group.child{margin-left:22px;border-radius:9px}
+.group-head{display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;user-select:none}
+.group-head:hover{background:color-mix(in srgb,currentColor 4%,transparent)}
+.group-head h2{font-size:12.5px;margin:0;font-weight:650;white-space:nowrap}
+.group-head .gcount{color:var(--muted);font-size:11px}
+.group-head .gstats{margin-left:auto;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.group-head .gstats b.up{color:var(--up)}.group-head .gstats b.down{color:var(--down)}
+.caret{width:10px;transition:transform .12s}
+.caret.open{transform:rotate(90deg)}
+/* Stock rows */
+.rows{display:flex;flex-direction:column}
+.row{display:grid;grid-template-columns:1fr auto auto auto;align-items:center;gap:10px;padding:9px 12px;border-top:1px solid var(--line);cursor:pointer}
+.row:hover{background:color-mix(in srgb,currentColor 4%,transparent)}
+.row .nm{display:flex;flex-direction:column;min-width:0}
+.row .nm .sname{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .nm .scode{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.row .px{font-variant-numeric:tabular-nums;text-align:right}
+.row .px .price{font-weight:700;font-size:13.5px;font-variant-numeric:tabular-nums}
+.row .px .chg{font-size:11.5px;color:var(--muted)}
+.row .pct{min-width:74px;text-align:center;font-weight:700;font-variant-numeric:tabular-nums;padding:5px 0;border-radius:7px;font-size:12.5px}
+.row .pct.up{background:color-mix(in srgb,var(--up) 16%,transparent);color:var(--up)}
+.row .pct.down{background:color-mix(in srgb,var(--down) 16%,transparent);color:var(--down)}
+.row .pct.flat{background:var(--card);color:var(--flat)}
+.row .ops{display:flex;gap:4px;align-items:center}
+.mini-btn{width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:6px;font-size:14px;line-height:1;padding:0;color:var(--muted)}
+.mini-btn:hover{border:0;background:var(--card);color:currentColor}
+.row .bar{height:4px;border-radius:2px;background:var(--card);margin-top:6px;overflow:hidden;display:flex}
+.row .bar i{display:block;height:100%}
+/* Detail drawer */
+.detail{grid-column:1/-1;border-top:1px solid var(--line);background:color-mix(in srgb,var(--bg) 60%,transparent);padding:12px 14px}
+.detail-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.detail-head .big{font-size:20px;font-weight:750;font-variant-numeric:tabular-nums}
+.detail-head .sub2{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.detail-head .spacer{flex:1}
+.detail-head .close{border:0;font-size:16px;color:var(--muted);padding:3px 7px}
+.detail-head .close:hover{border:0;color:currentColor}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:8px;margin:12px 0}
+.metric{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
+.metric .k{font-size:11px;color:var(--muted)}
+.metric .v{font-weight:650;font-variant-numeric:tabular-nums;margin-top:2px;font-size:12.5px}
+.tabs{display:inline-flex;gap:2px;border:1px solid var(--line);border-radius:8px;padding:2px;margin:12px 0 6px}
+.tabs button{border:0;border-radius:6px;font-size:12px;padding:5px 12px}
+.tabs button.active{background:var(--card)}
+.chart-wrap{position:relative;width:100%}
+svg.chart{display:block;width:100%;height:auto}
+.crosshair{position:absolute;pointer-events:none;opacity:0;border-left:1px dashed rgba(120,130,150,.6)}
+.crosshair.on{opacity:1}
+.ohlc-strip{display:flex;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);margin-top:6px;min-height:1.3em}
+.ohlc-strip b{color:var(--fg);font-variant-numeric:tabular-nums}
+.ma-legend{display:flex;gap:10px;font-size:11px;color:var(--muted);margin-top:6px;flex-wrap:wrap}
+.ma-legend span{display:inline-flex;align-items:center;gap:4px}
+.ma-legend i{width:10px;height:3px;border-radius:2px;display:inline-block}
+.note{font-size:10.5px;color:var(--muted);margin-top:8px}
+/* Dropdown menu */
+.menu-wrap{position:relative}
+.menu{position:absolute;right:0;top:calc(100% + 4px);min-width:170px;background:var(--bg);border:1px solid var(--line);border-radius:9px;box-shadow:0 8px 28px rgba(0,0,0,.25);padding:4px;z-index:20}
+.menu button{display:flex;width:100%;gap:8px;align-items:center;border:0;border-radius:6px;padding:7px 9px;font-size:12.5px;text-align:left}
+.menu button:hover{background:var(--card)}
+.menu .danger{color:var(--up)}
+/* Dialog */
+dialog{border:1px solid var(--line);border-radius:12px;padding:0;background:var(--bg);color:var(--fg);max-width:420px;width:calc(100% - 32px)}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+.dlg-body{padding:18px}
+.dlg-body h3{margin:0 0 6px;font-size:15px}
+.dlg-body p{margin:0 0 12px;color:var(--muted);font-size:12.5px}
+.dlg-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+/* Empty */
+.empty{padding:16px;color:var(--muted);text-align:center;font-size:12.5px}
+@media (max-width:560px){
+  header{padding:9px 10px}
+  .toolbar{padding:9px 10px}
+  #groups{padding:0 10px 30px}
+  .row{grid-template-columns:1fr auto auto;gap:8px}
+  .row .pct{grid-column:2;grid-row:1}
+  .row .ops{grid-column:3;grid-row:1}
+  .row .px{display:none}
+  .detail{padding:10px}
+}
+</style></head><body>
+<header>
+  <h1>LeekFund</h1>
+  <span class="sub" id="updated">连接中</span>
+  <span class="grow"></span>
+  <button class="icon-btn" id="refresh" type="button">⟳ 刷新</button>
+</header>
+<div id="ticker" aria-label="指数与自选平铺条"></div>
+<div class="toolbar">
+  <form id="search"><input id="keyword" placeholder="搜索 A 股名称或代码" aria-label="搜索 A 股名称或代码" autocomplete="off"><button type="submit">搜索</button></form>
+  <button id="new-group" type="button">＋ 新增分组</button>
+</div>
+<div id="message" role="status"></div>
+<main id="groups"></main>
+<dialog id="editor"><div class="dlg-body">
+  <h3 id="editor-title"></h3>
+  <p id="editor-description"></p>
+  <input id="editor-input" maxlength="100" style="width:100%">
+  <div class="dlg-actions">
+    <button type="button" id="editor-cancel">取消</button>
+    <button type="button" id="editor-submit">确定</button>
+  </div>
+</div></dialog>
+<script type="module">
+let nextId = 0
+const pending = new Map()
+let watchlist = { stocks: [], groups: [], holdingCodes: [], watchCodes: [], focusCodes: [], statusBarStockCodes: [] }
+let expandedSeeded = false
+let quotes = new Map()
+let refreshId = 0
+let refreshing = false
+let selectedCode = null
+const expanded = new Set()
+const defaultIndexes = ['sh000001','sz399006','sh000688','b_NKY','b_KOSPI']
+
+const $ = (id) => document.getElementById(id)
+const message = $('message')
+function saveUi(){ if (window.openai?.setWidgetState) window.openai.setWidgetState({ selectedCode, expandedGroups: [...expanded] }) }
+function request(method, params) { return new Promise((resolve, reject) => { const id = ++nextId; pending.set(id, { resolve, reject }); parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*') }) }
+function notify(method, params) { parent.postMessage({ jsonrpc: '2.0', method, params }, '*') }
+addEventListener('message', event => { if (event.source !== parent || event.data?.jsonrpc !== '2.0') return; const msg = event.data; if (typeof msg.id === 'number' && pending.has(msg.id)) { const p = pending.get(msg.id); pending.delete(msg.id); msg.error ? p.reject(new Error(msg.error.message)) : p.resolve(msg.result) } })
+const ready = request('ui/initialize', { appInfo: { name: 'leek-fund', version: '0.1.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' }).then(() => notify('ui/notifications/initialized', {}))
+try { const initialUi = window.openai?.widgetState || {}; if (initialUi.selectedCode) selectedCode = initialUi.selectedCode; for (const g of initialUi.expandedGroups || []) expanded.add(g) } catch {}
+
+async function call(name, args = {}) { await ready; const result = await request('tools/call', { name, arguments: args }); if (result.isError) throw new Error(result.content?.[0]?.text || '操作失败'); return result.structuredContent }
+async function mutate(name, args) { const result = await call(name, args); if (!result.ok) throw new Error(result.error || '操作失败'); await refresh(); return result }
+
+function el(tag, cls, text) { const node = document.createElement(tag); if (cls) node.className = cls; if (text !== undefined) node.textContent = text; return node }
+function fmtPrice(code, name, value) { if (!Number.isFinite(value) || value <= 0) return '--'; return (isEtf(code, name) || value < 1) ? trunc3(value) : value.toFixed(2) }
+function trunc3(value) { const t = value.toFixed(5); const i = t.indexOf('.'); return i < 0 ? t : t.slice(0, i + 4) }
+function isEtf(code, name) { return /^(sh51|sh52|sh56|sh588|sh589|sz159)/.test(code) || /ETF/i.test(name) }
+function fmtSignedPercent(value) { return `${value > 0 ? '+' : ''}${value.toFixed(2)}%` }
+function toneClass(value) { return value > 0.005 ? 'up' : value < -0.005 ? 'down' : 'flat' }
+function fmtHands(v) { if (!Number.isFinite(v) || v <= 0) return '--'; if (v >= 1e4) return `${(v/1e4).toFixed(2)} 万手`; return `${Math.round(v).toLocaleString('zh-CN')} 手` }
+function fmtYuan(v) { if (!Number.isFinite(v) || v <= 0) return '--'; if (v >= 1e8) return `${(v/1e8).toFixed(2)} 亿`; if (v >= 1e4) return `${(v/1e4).toFixed(2)} 万`; return `${Math.round(v)} 元` }
+
+function editDialog({ title, description = '', value = '', input = false, submit = '确定' }) {
+  return new Promise(resolve => {
+    const dialog = $('editor'), field = $('editor-input')
+    $('editor-title').textContent = title
+    $('editor-description').textContent = description
+    $('editor-submit').textContent = submit
+    field.style.display = input ? '' : 'none'
+    field.required = input
+    field.value = value
+    dialog.onclose = () => resolve(dialog.returnValue === 'confirm' ? (input ? field.value.trim() : true) : null)
+    $('editor-form')
+    $('editor-submit').onclick = () => { if (input && !field.value.trim()) return; dialog.close('confirm') }
+    $('editor-cancel').onclick = () => dialog.close('cancel')
+    dialog.showModal()
+    if (input) field.focus()
+  })
+}
+
+let watchlistGroups = () => watchlist.groups
+const groupOfCode = (code) => watchlist.groups.find(g => g.stockCodes.includes(code))
+
+function renderGroup(name, codes, group, key, isChild = false) {
+  const section = el('section', 'group' + (isChild ? ' child' : ''))
+  const head = el('div', 'group-head')
+  const caret = el('span', 'caret' + (expanded.has(key) ? ' open' : ''), '▶')
+  const h2 = el('h2', null, name)
+  const count = el('span', 'gcount', `${codes.length}`)
+  head.append(caret, h2, count)
+  let up = 0, down = 0
+  for (const code of codes) { const q = quotes.get(code); if (q?.available) { if (q.percent > 0) up++; else if (q.percent < 0) down++ } }
+  const stats = el('span', 'gstats', `↑${up} ↓${down}`)
+  stats.innerHTML = `<b class="up">↑${up}</b> <b class="down">↓${down}</b>`
+  stats.replaceChildren(el('span', null, `↑${up} `), el('b', 'up', up), el('span', null, ' ↓'), el('b', 'down', down))
+  head.append(stats)
+  head.onclick = () => { expanded.has(key) ? expanded.delete(key) : expanded.add(key); saveUi(); render() }
+  section.append(head)
+  if (!expanded.has(key)) return section
+  const rows = el('div', 'rows')
+  if (!codes.length) rows.append(el('div', 'empty', '暂无股票'))
+  else for (const code of codes) rows.append(stockRow(code, group?.id, key, codes))
+  section.append(rows)
+  return section
+}
+
+function moveButtons(code, groupId, listKey, codes) {
+  const wrap = el('span', 'ops')
+  const idx = codes.indexOf(code)
+  const up = el('button', 'mini-btn', '▲'); up.title = '上移'; up.type = 'button'
+  up.onclick = (e) => { e.stopPropagation(); if (idx > 0) void doMove(code, codes[idx - 1], groupId, listKey) }
+  const down = el('button', 'mini-btn', '▼'); down.title = '下移'; down.type = 'button'
+  down.onclick = (e) => { e.stopPropagation(); if (idx < codes.length - 1) void doMove(code, codes[idx + 1], groupId, listKey) }
+  up.disabled = idx <= 0; down.disabled = idx >= codes.length - 1
+  wrap.append(up, down)
+  return wrap
+}
+async function doMove(code, before, groupId, listKey) {
+  try {
+    if (listKey === 'holding' || listKey === 'focus' || listKey === 'watch') await mutate('stock_reorder', { kind: 'mark', mark: listKey, code, before })
+    else await mutate('stock_reorder', { kind: 'stock', code, ...(groupId ? { targetGroupId: groupId } : {}), ...(before ? { before } : {}) })
+  } catch (error) { message.textContent = error.message }
+}
+
+function chip(label, active, mark, code) {
+  const b = el('button', null, (active ? '✓ ' : '') + label)
+  b.style.border = '0'; b.style.padding = '4px 8px'; b.style.fontSize = '11.5px'; b.style.textAlign = 'left'
+  b.onclick = (e) => { e.stopPropagation(); void mutate('stock_mark', { code, mark, value: !active }).catch(err => message.textContent = err.message) }
+  return b
+}
+function removeChip(code) {
+  const b = el('button', 'danger', '删除自选')
+  b.style.border = '0'; b.style.padding = '4px 8px'; b.style.fontSize = '11.5px'; b.style.textAlign = 'left'
+  b.onclick = async (e) => { e.stopPropagation(); if (await editDialog({ title: '删除自选股', description: `确定删除 ${quotes.get(code)?.name || code}？`, submit: '删除' })) await mutate('stock_remove', { code }).catch(err => message.textContent = err.message) }
+  return b
+}
+function tickerChip(code) {
+  const active = (watchlist.statusBarStockCodes || []).includes(code)
+  const b = el('button', null, (active ? '✓ 平铺条' : '平铺条'))
+  b.style.border = '0'; b.style.padding = '4px 8px'; b.style.fontSize = '11.5px'; b.style.textAlign = 'left'
+  b.onclick = (e) => { e.stopPropagation(); void mutate('stock_ticker_mark', { code, value: !active }).catch(err => message.textContent = err.message) }
+  return b
+}
+function groupSelect(code, groupId) {
+  const select = document.createElement('select')
+  select.style.fontSize = '11.5px'; select.style.padding = '4px 6px'; select.style.borderRadius = '6px'
+  select.append(new Option('→ 移到…', '', false, false))
+  for (const g of watchlist.groups) { if (!g.parentId) select.append(new Option(`📁 ${g.name}`, g.id, false, g.id === groupId)); for (const c of watchlist.groups.filter(x => x.parentId === g.id)) select.append(new Option(`  ↳ ${c.name}`, c.id, false, c.id === groupId)) }
+  select.append(new Option('未分组', '', false, !groupId))
+  select.onchange = () => { if (select.value === '') return; void mutate('stock_group_move', { code, ...(select.value ? { groupId: select.value } : {}) }).catch(err => { message.textContent = err.message; select.value = groupId || '' }) }
+  return select
+}
+function rowMenu(code, groupId, listKey, codes, quote) {
+  const wrap = el('span', 'menu-wrap')
+  const btn = el('button', 'mini-btn', '⋯'); btn.type = 'button'
+  const menu = el('div', 'menu')
+  const holding = (watchlist.holdingCodes || []).includes(code)
+  const focus = (watchlist.focusCodes || []).includes(code)
+  const watch = (watchlist.watchCodes || []).includes(code)
+  menu.append(chip(`持仓`, holding, 'holding', code), chip(`重点关注`, focus, 'focus', code), chip(`关注`, watch, 'watch', code), tickerChip(code))
+  menu.append(groupSelect(code, groupId))
+  menu.append(removeChip(code))
+  let open = false
+  btn.onclick = (e) => { e.stopPropagation(); open = !open; menu.style.display = open ? 'block' : 'none' }
+  document.addEventListener('click', () => { if (open) { open = false; menu.style.display = 'none' } })
+  wrap.append(btn, menu)
+  menu.style.display = 'none'
+  return wrap
+}
+
+function stockRow(code, groupId, listKey, codes) {
+  const quote = quotes.get(code)
+  const row = el('div', 'row')
+  const nm = el('div', 'nm')
+  nm.append(el('span', 'sname', quote?.name || code), el('span', 'scode', code.toUpperCase()))
+  const px = el('div', 'px')
+  px.append(el('div', 'price', quote?.available ? fmtPrice(code, quote.name, quote.price) : '—'))
+  const chg = el('div', 'chg', quote?.available ? `${quote.updown >= 0 ? '+' : ''}${fmtPrice(code, quote.name, quote.updown)}` : '')
+  px.append(chg)
+  const pct = el('div', 'pct' + (quote?.available ? ' ' + toneClass(quote.percent) : ' flat'), quote?.available ? fmtSignedPercent(quote.percent) : '—')
+  if (quote?.available) { const bar = el('div', 'bar'); const width = Math.min(100, Math.abs(quote.percent)); const i = el('i'); i.style.width = `${width}%`; i.style.background = quote.percent > 0 ? 'var(--up)' : quote.percent < 0 ? 'var(--down)' : 'var(--flat)'; bar.append(i); nm.append(bar) }
+  const ops = rowMenu(code, groupId, listKey, codes, quote)
+  const order = moveButtons(code, groupId, listKey, codes)
+  ops.appendChild(order)
+  row.append(nm, px, pct, ops)
+  row.onclick = () => { selectedCode = selectedCode === code ? null : code; saveUi(); render() }
+  if (selectedCode === code) { const det = el('div', 'detail'); det.id = 'detail-' + code; det.append(el('div', 'empty', '加载中…')); row.append(det) }
+  return row
+}
+
+function render() {
+  const root = $('groups')
+  root.replaceChildren()
+  if (!watchlist.stocks?.length) { root.append(el('div', 'empty', '自选列表为空 · 用上方搜索添加股票')); renderTicker(); return }
+  const grouped = new Set(watchlist.groups.flatMap(g => g.stockCodes))
+  const isA = code => /^(sh|sz|bj)/.test(code)
+  const holding = (watchlist.holdingCodes || []).filter(isA)
+  const focusList = (watchlist.focusCodes || []).filter(code => isA(code) && !holding.includes(code))
+  const ungroupped = watchlist.stocks.filter(code => isA(code) && !grouped.has(code))
+  const top = watchlist.groups.filter(g => !g.parentId)
+  if (holding.length) root.append(renderGroup('持仓', holding, null, 'holding'))
+  if (focusList.length) root.append(renderGroup('重点关注', focusList, null, 'focus'))
+  if (ungroupped.length) root.append(renderGroup('未分组', ungroupped, null, 'ungroupped'))
+  for (const g of top) {
+    root.append(renderGroup(g.name, g.stockCodes, g, g.id))
+    if (expanded.has(g.id)) for (const c of watchlist.groups.filter(x => x.parentId === g.id)) root.append(renderGroup(c.name, c.stockCodes, c, c.id, true))
+  }
+  renderTicker()
+  if (selectedCode) { const host = document.getElementById('detail-' + selectedCode); if (host) void showDetail(selectedCode, host) }
+}
+
+function renderTicker() {
+  const root = $('ticker')
+  root.replaceChildren()
+  const codes = [...defaultIndexes, ...(watchlist.statusBarStockCodes || [])]
+  for (const code of codes) {
+    const q = quotes.get(code)
+    const item = el('div', 'ti')
+    item.append(el('span', 'n', q?.name || code))
+    item.append(el('span', 'p ' + (q?.available ? toneClass(q.percent) : 'flat'), q?.available ? fmtPrice(code, q.name, q.price) : '—'))
+    item.append(el('span', 'c ' + (q?.available ? toneClass(q.percent) : ''), q?.available ? fmtSignedPercent(q.percent) : ''))
+    root.append(item)
+  }
+}
+
+async function refresh() {
+  const id = ++refreshId
+  refreshing = true
+  try {
+    message.textContent = ''
+    const state = await call('stock_state')
+    if (id !== refreshId) return
+    watchlist = state
+    if (!expandedSeeded) { for (const key of ['holding', 'focus', 'ungroupped', ...state.groups.map(g => g.id)]) expanded.add(key); expandedSeeded = true }
+    render()
+    const data = await call('stock_quote', { codes: [...new Set([...state.stocks, ...defaultIndexes, ...(state.statusBarStockCodes || [])])] })
+    if (id !== refreshId) return
+    quotes = new Map(data.quotes.map(q => [q.code, q]))
+    render()
+    $('updated') && ($('updated').textContent = `更新于 ${new Date().toLocaleTimeString()}${data.failed && data.failed.length ? ' · 部分不可用' : ''}`)
+  } catch (error) {
+    if (id !== refreshId) return
+    message.textContent = error.message
+    $('updated') && ($('updated').textContent = '更新失败')
+  } finally { if (id === refreshId) refreshing = false }
+}
+
+// ── Detail: 5-min K-line SVG ────────────────────────────────────────────
+const MA_COLORS = { 5: '#d1a03c', 10: '#7092d8', 20: '#b27acc', 30: '#84939f', 60: '#399d9e' }
+
+function maSeries(closes, period) {
+  const out = []
+  for (let i = 0; i < closes.length; i++) {
+    if (i + 1 < period) { out.push(null); continue }
+    let sum = 0, ok = true
+    for (let k = i - period + 1; k <= i; k++) { const v = closes[k]; if (!Number.isFinite(v)) { ok = false; break } sum += v }
+    out.push(ok ? sum / period : null)
+  }
+  return out
+}
+function barExtremes(bars) { if (!bars.length) return null; let hi = -Infinity, lo = Infinity, hiI = -1, loI = -1; for (let i = 0; i < bars.length; i++) { const b = bars[i]; if (!Number.isFinite(b.high) || !Number.isFinite(b.low) || b.high <= 0 || b.low <= 0) continue; if (b.high > hi) { hi = b.high; hiI = i } if (b.low < lo) { lo = b.low; loI = i } } return hiI < 0 || loI < 0 ? null : { high: hi, low: lo } }
+function priceToY(price, scale) { return scale.top + ((scale.max - price) / (scale.max - scale.min)) * (scale.bottom - scale.top) }
+function yToPrice(y, scale) { return scale.max - ((y - scale.top) / (scale.bottom - scale.top)) * (scale.max - scale.min) }
+function buildScale(rawMin, rawMax, top, bottom, pad = 0.06, tick = 0.01) { const min0 = Number.isFinite(rawMin) ? rawMin : 0, max0 = Number.isFinite(rawMax) ? rawMax : 0; const span = max0 - min0; const p = span > 0 ? span * pad : Math.max(tick * 2, Math.abs(max0) * 0.02 || tick); return { min: min0 - p, max: max0 + p, top, bottom } }
+
+function klineSvg(detail) {
+  const bars = Array.isArray(detail.kline5) ? detail.kline5 : []
+  const warmup = Array.isArray(detail.klineWarmup) ? detail.klineWarmup : []
+  if (!bars.length) return el('div', 'empty', '暂无 5 分钟 K 线数据')
+  const W = 720, H = 320, pad = { l: 62, r: 12, t: 10, b: 22 }
+  const plot = { left: pad.l, right: W - pad.r, top: pad.t, bottom: H - pad.b }
+  const extremes = barExtremes(bars)
+  if (!extremes) return el('div', 'empty', '暂无 5 分钟 K 线数据')
+  const allCloses = [...warmup, ...bars.map(b => b.close)]
+  const tickDigits = isEtf(detail.code, detail.name) ? 3 : 2
+  const tick = Math.pow(10, -tickDigits)
+  const maValues = new Map()
+  let rawMin = extremes.low, rawMax = extremes.high
+  for (const p of [5, 10, 20, 30, 60]) { const vals = maSeries(allCloses, p).slice(warmup.length); maValues.set(p, vals); for (const v of vals) { if (v !== null && Number.isFinite(v)) { if (v < rawMin) rawMin = v; if (v > rawMax) rawMax = v } } }
+  const scale = buildScale(rawMin, rawMax, plot.top, plot.bottom, 0.06, tick)
+  const fmt = (v) => fmtPrice(detail.code, detail.name, v)
+  const slotW = (plot.right - plot.left) / 48
+  let svgParts = []
+  const xOfTime = (t) => { const [h, m] = t.split(':').map(Number); const mins = h * 60 + m; const pct = (mins - 9 * 60 - 30) / (15 * 60 - 9 * 60 - 30); return plot.left + pct * (plot.right - plot.left) }
+  // grid + dual axis
+  for (let i = 0; i <= 5; i++) {
+    const price = scale.max - ((scale.max - scale.min) * i) / 5
+    const y = priceToY(price, scale)
+    const pct = detail.yestclose > 0 ? ((price - detail.yestclose) / detail.yestclose) * 100 : 0
+    const tone = pct > 0.005 ? 'var(--up)' : pct < -0.005 ? 'var(--down)' : '#8a94a6'
+    svgParts.push(`<line x1="${pad.l}" x2="${W - pad.r}" y1="${y.toFixed(2)}" y2="${y.toFixed(2)}" stroke="rgba(128,128,128,.18)" stroke-width="1"/>`)
+    svgParts.push(`<text x="${pad.l - 6}" y="${(y + 3).toFixed(2)}" text-anchor="end" font-size="10" fill="${tone}">${pct > 0 ? '+' : ''}${pct.toFixed(2)}%</text>`)
+    svgParts.push(`<text x="${(W - pad.r + 6)}" y="${(y + 3).toFixed(2)}" text-anchor="start" font-size="10" fill="var(--muted)">${fmt(price)}</text>`)
+  }
+  const yestY = priceToY(detail.yestclose, scale)
+  svgParts.push(`<line x1="${pad.l}" x2="${W - pad.r}" y1="${yestY.toFixed(2)}" y2="${yestY.toFixed(2)}" stroke="#8a94a6" stroke-width="1" stroke-dasharray="4 4"/>`)
+  svgParts.push(`<text x="${pad.l + 4}" y="${(yestY - 4).toFixed(2)}" font-size="9.5" fill="#8a94a6">昨收 ${fmt(detail.yestclose)}</text>`)
+  for (const label of [['09:30', plot.left, 'start'], ['10:30', xOfTime('10:30'), 'middle'], ['11:30/13:00', (plot.left + plot.right) / 2, 'middle'], ['14:00', xOfTime('14:00'), 'middle'], ['15:00', plot.right, 'end']]) svgParts.push(`<text x="${label[1].toFixed(2)}" y="${H - 6}" text-anchor="${label[2]}" font-size="9.5" fill="var(--muted)">${label[0]}</text>`)
+  // candles
+  const bodyRect = []
+  const wickLine = []
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i]
+    const x = xOfTime(b.time)
+    const up = b.close >= b.open
+    const color = up ? 'var(--up)' : 'var(--down)'
+    const highY = priceToY(b.high, scale), lowY = priceToY(b.low, scale), openY = priceToY(b.open, scale), closeY = priceToY(b.close, scale)
+    wickLine.push(`<line x1="${x.toFixed(2)}" y1="${highY.toFixed(2)}" x2="${x.toFixed(2)}" y2="${lowY.toFixed(2)}" stroke="${color}" stroke-width="1.2"/>`)
+    const bodyY = Math.min(openY, closeY), bodyH = Math.max(1, Math.abs(closeY - openY)), bodyW = Math.max(2, Math.min(5.5, slotW * 0.68))
+    bodyRect.push(`<rect x="${(x - bodyW / 2).toFixed(2)}" y="${bodyY.toFixed(2)}" width="${bodyW.toFixed(2)}" height="${bodyH.toFixed(2)}" fill="${color}"/>`)
+  }
+  svgParts.push(wickLine.join(''), bodyRect.join(''))
+  // MA polylines
+  for (const [period, vals] of maValues) {
+    const points = []
+    for (let i = 0; i < bars.length; i++) { const v = vals[i]; if (v === null || !Number.isFinite(v)) continue; points.push(`${xOfTime(bars[i].time).toFixed(2)},${priceToY(v, scale).toFixed(2)}`) }
+    if (points.length > 1) svgParts.push(`<polyline fill="none" stroke="${MA_COLORS[period]}" stroke-width="1.3" opacity=".9" stroke-linejoin="round" points="${points.join(' ')}"/>`)
+  }
+  const svg = el('svg', 'chart')
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`)
+  svg.setAttribute('role', 'img')
+  svg.setAttribute('aria-label', `${detail.name} 5 分钟 K 线`)
+  svg.innerHTML = svgParts.join('')
+  // hover crosshair with nearest-bar snap
+  const hover = el('div', 'crosshair')
+  const ohlc = el('div', 'ohlc-strip')
+  svg.addEventListener('mousemove', (ev) => {
+    const rect = svg.getBoundingClientRect()
+    const sx = (ev.clientX - rect.left) * (W / rect.width)
+    const sy = (ev.clientY - rect.top) * (H / rect.height)
+    if (sy < plot.top || sy > plot.bottom) { hover.classList.remove('on'); ohlc.replaceChildren(); return }
+    let nearest = -1, ndx = slotW * 0.62
+    for (let i = 0; i < bars.length; i++) { const dx = Math.abs(xOfTime(bars[i].time) - sx); if (dx < ndx) { ndx = dx; nearest = i } }
+    if (nearest < 0) return
+    const b = bars[nearest]
+    hover.style.left = `${xOfTime(b.time) * (rect.width / W)}px`
+    hover.style.top = `${plot.top * (rect.height / H)}px`
+    hover.style.height = `${(plot.bottom - plot.top) * (rect.height / H)}px`
+    hover.classList.add('on')
+    ohlc.replaceChildren(
+      el('span', null, `${b.time}${b.completed ? '' : ' · 进行中'}`),
+      el('span', null, '开 ', el('b', null, fmt(b.open))),
+      el('span', null, '高 ', el('b', null, fmt(b.high))),
+      el('span', null, '低 ', el('b', null, fmt(b.low))),
+      el('span', null, '收 ', el('b', null, fmt(b.close))),
+      el('span', null, '量 ', el('b', null, fmtHands(b.volume))),
+    )
+  })
+  svg.addEventListener('mouseleave', () => { hover.classList.remove('on'); ohlc.replaceChildren() })
+  const wrap = el('div', 'chart-wrap')
+  wrap.style.position = 'relative'
+  wrap.append(svg, hover)
+  return { wrap, ohlc, hover }
+}
+
+async function showDetail(code, container) {
+  const host = container || document.getElementById('detail-' + code)
+  if (!host) return
+  host.replaceChildren()
+  try {
+    const detail = await call('stock_detail', { code })
+    if (!document.contains(host)) return
+    renderDetail(host, detail)
+  } catch (error) {
+    if (!document.contains(host)) return
+    host.append(el('div', 'empty', '详情加载失败：' + error.message))
+  }
+}
+
+function renderDetail(host, detail) {
+  host.replaceChildren()
+  const head = el('div', 'detail-head')
+  const big = el('span', 'big ' + toneClass(detail.price - detail.yestclose), fmtPrice(detail.code, detail.name, detail.price))
+  head.append(big)
+  head.append(el('span', 'sub2', `${(detail.price - detail.yestclose) >= 0 ? '+' : ''}${fmtPrice(detail.code, detail.name, detail.price - detail.yestclose)} · ${fmtSignedPercent(detail.yestclose ? ((detail.price - detail.yestclose) / detail.yestclose) * 100 : 0)} · ${detail.time || ''}`))
+  head.append(el('span', 'spacer'))
+  const close = el('button', 'close', '×'); close.setAttribute('aria-label', '关闭详情')
+  close.onclick = (e) => { e.stopPropagation(); selectedCode = null; saveUi(); render() }
+  head.append(close)
+  host.append(head)
+
+  const metrics = el('div', 'metrics')
+  const cells = [
+    ['今开', fmtPrice(detail.code, detail.name, detail.open), ''], ['昨收', fmtPrice(detail.code, detail.name, detail.yestclose), ''],
+    ['最高', fmtPrice(detail.code, detail.name, detail.high), 'up'], ['最低', fmtPrice(detail.code, detail.name, detail.low), 'down'],
+    ['涨停', fmtPrice(detail.code, detail.name, detail.limitUp), 'up'], ['跌停', fmtPrice(detail.code, detail.name, detail.limitDown), 'down'],
+    ['量比', Number.isFinite(detail.volumeRatio) && detail.volumeRatio > 0 ? detail.volumeRatio.toFixed(2) : '--', ''],
+    ['换手率', Number.isFinite(detail.turnoverRate) && detail.turnoverRate > 0 ? `${detail.turnoverRate.toFixed(2)}%` : '--', ''],
+    ['成交额', fmtYuan(detail.amount), ''], ['成交量', fmtHands(detail.volume), ''],
+    ['流通市值', Number.isFinite(detail.circulatingMarketCap) && detail.circulatingMarketCap > 0 ? `${(detail.circulatingMarketCap / 1e8).toFixed(2)} 亿` : '--', ''],
+    ['60日区间', detail.high60 > 0 && detail.low60 > 0 ? `${fmtPrice(detail.code, detail.name, detail.low60)} - ${fmtPrice(detail.code, detail.name, detail.high60)}` : '--', ''],
+  ]
+  for (const [k, v, tone] of cells) { const m = el('div', 'metric'); m.append(el('div', 'k', k), el('div', 'v ' + tone, v)); metrics.append(m) }
+  host.append(metrics)
+
+  const tabs = el('div', 'tabs')
+  const klineBtn = el('button', 'active', '5分钟K线'), dailyBtn = el('button', null, '当日数据')
+  tabs.append(klineBtn, dailyBtn)
+  host.append(tabs)
+  const body = el('div')
+  host.append(body)
+
+  let view = 'kline'
+  function draw() {
+    body.replaceChildren()
+    if (view === 'kline') {
+      const chart = klineSvg(detail)
+      if (chart.wrap) {
+        body.append(chart.wrap, chart.ohlc)
+        const legend = el('div', 'ma-legend')
+        for (const p of [5, 10, 20, 30, 60]) { const v = detail.ma?.['ma' + p]; const s = el('span'); const dot = el('i'); dot.style.background = MA_COLORS[p]; s.append(dot, document.createTextNode(`MA${p} `), el('b', null, v != null && Number.isFinite(v) ? fmtPrice(detail.code, detail.name, v) : '--')); legend.append(s) }
+        body.append(legend)
+      } else body.append(chart)
+    } else {
+      const grid2 = el('div', 'metrics')
+      const dailyRows = [
+        ['近5日', detail.return5], ['近20日', detail.return20],
+      ]
+      for (let i = 0; i < 4; i++) { const cell = el('div', 'metric'); grid2.append(cell) }
+      const r5 = el('div', 'metric'), r20 = el('div', 'metric')
+      r5.append(el('div', 'k', '近5日涨跌幅'), el('div', 'v ' + (detail.return5 != null ? toneClass(detail.return5) : ''), detail.return5 != null && Number.isFinite(detail.return5) ? fmtSignedPercent(detail.return5) : '--'))
+      r20.append(el('div', 'k', '近20日涨跌幅'), el('div', 'v ' + (detail.return20 != null ? toneClass(detail.return20) : ''), detail.return20 != null && Number.isFinite(detail.return20) ? fmtSignedPercent(detail.return20) : '--'))
+      grid2.append(r5, r20)
+      // 60日区间位置
+      if (detail.high60 > 0 && detail.low60 > 0) {
+        const pos = ((detail.price - detail.low60) / (detail.high60 - detail.low60)) * 100
+        const cell = el('div', 'metric'); cell.append(el('div', 'k', '60日区间位置'), el('div', 'v', pos.toFixed(1) + '%'))
+        grid2.append(cell)
+      }
+      body.append(grid2)
+      const maCard = el('div', 'ma-legend')
+      for (const p of [5, 10, 20, 30, 60]) { const v = detail.dailyMA?.['ma' + p]; const s = el('span'); const dot = el('i'); dot.style.background = MA_COLORS[p]; s.append(dot, document.createTextNode(`MA${p}(日) `), el('b', null, v != null && Number.isFinite(v) && v > 0 ? fmtPrice(detail.code, detail.name, v) : '--')); maCard.append(s) }
+      body.append(maCard)
+      body.append(el('p', 'note', '区间位置仅描述历史价格范围，不代表估值、预测或买卖建议。'))
+    }
+  }
+  klineBtn.onclick = () => { view = 'kline'; klineBtn.classList.add('active'); dailyBtn.classList.remove('active'); draw() }
+  dailyBtn.onclick = () => { view = 'daily'; dailyBtn.classList.add('active'); klineBtn.classList.remove('active'); draw() }
+  draw()
+}
+
+async function createGroup(parentId) {
+  const name = await editDialog({ title: parentId ? '新增子分组' : '新增分组', input: true, submit: '创建' })
+  if (name !== null) await mutate('stock_group_create', { name, ...(parentId ? { parentId } : {}) })
+}
+
+// group actions (rename / delete / add child)
+function groupOps(group) {
+  if (!group) return null
+  const wrap = el('span', 'menu-wrap')
+  const btn = el('button', 'mini-btn', '⋯'); btn.type = 'button'
+  const menu = el('div', 'menu')
+  if (!group.parentId) { const c = el('button', null, '新增子分组'); c.onclick = () => createGroup(group.id); menu.append(c) }
+  const rn = el('button', null, '重命名'); rn.onclick = async () => { const name = await editDialog({ title: '重命名分组', value: group.name, input: true, submit: '保存' }); if (name !== null) await mutate('stock_group_rename', { id: group.id, name }) }
+  const del = el('button', 'danger', '删除分组'); del.onclick = async () => { if (await editDialog({ title: '删除分组', description: `删除「${group.name}」及其子分组，股票会保留在未分组。`, submit: '删除' })) await mutate('stock_group_delete', { id: group.id }) }
+  menu.append(rn, del)
+  let open = false
+  btn.onclick = (e) => { e.stopPropagation(); open = !open; menu.style.display = open ? 'block' : 'none' }
+  document.addEventListener('click', () => { if (open) { open = false; menu.style.display = 'none' } })
+  wrap.append(btn, menu)
+  menu.style.display = 'none'
+  return wrap
+}
+
+$('refresh').onclick = refresh
+$('new-group').onclick = () => createGroup(null).catch(err => message.textContent = err.message)
+$('search').onsubmit = async (event) => {
+  event.preventDefault()
+  const keyword = $('keyword').value.trim()
+  if (!keyword) return
+  try {
+    message.textContent = '搜索中…'
+    const data = await call('stock_search', { keyword })
+    const list = el('div')
+    list.style.display = 'grid'; list.style.gap = '8px'; list.style.padding = '0 14px 12px'; list.style.maxWidth = '1120px'; list.style.margin = '0 auto'
+    for (const item of data.results) {
+      const row = el('div', 'result-row')
+      row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:9px 12px;border:1px solid var(--line);border-radius:9px'
+      const t = el('div'); t.append(el('div', null, item.name), el('div', 'muted', item.code.toUpperCase()))
+      const add = el('button', null, '加入自选')
+      add.onclick = async () => { add.disabled = true; try { await mutate('stock_add', { code: item.code }); message.textContent = `已添加 ${item.name}` } catch (err) { message.textContent = err.message } finally { add.disabled = false } }
+      row.append(t, add)
+      list.append(row)
+    }
+    const old = document.querySelector('.search-list')
+    old?.remove()
+    list.className = 'search-list'
+    list.style.display = 'grid'
+    $('groups').before(list)
+    message.textContent = data.results.length ? '' : '未找到匹配的 A 股'
+    if (data.results.length) render()
+  } catch (error) { message.textContent = error.message }
+}
+ready.then(refresh).catch(error => { message.textContent = error.message })
+setInterval(() => { if (!document.hidden && !refreshing && !document.querySelector('dialog[open]')) void refresh() }, 3000)
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !refreshing) void refresh() })
+</script></body></html>

@@ -27,6 +27,45 @@ export interface BarExtremes {
   lowIndex: number
 }
 
+/** One grid row of the chart's value axis. `percent` is present only when the
+ *  percentage axis is meaningful (the 5-minute 分时 chart, referenced to 昨收). */
+export interface ChartAxisRow {
+  readonly price: number
+  readonly y: number
+  /** Percent change vs 昨收, or null when this period must not show percentages. */
+  readonly percent: number | null
+}
+
+/**
+ * Build the chart's horizontal grid rows: price labels always, percentage
+ * labels only when `withPercent` is true and a usable 昨收 exists.
+ *
+ * Only the 5-minute 分时 chart may reference prices to today's 昨收. Longer
+ * windows (15/30/60m, day, week) span sessions whose reference close is a
+ * different value, so a single percent axis against today's 昨收 would
+ * misrepresent them; those charts show price only.
+ */
+export function chartAxisRows(
+  scale: PriceScale,
+  divisions = 5,
+  yestclose = 0,
+  withPercent = false
+): ChartAxisRow[] {
+  const count = Number.isInteger(divisions) && divisions > 0 ? divisions : 5
+  const span = scale.max - scale.min
+  const percentBase = Number.isFinite(yestclose) && yestclose > 0 ? yestclose : null
+  const rows: ChartAxisRow[] = []
+  for (let i = 0; i <= count; i += 1) {
+    const price = scale.max - (span * i) / count
+    rows.push({
+      price,
+      y: priceToY(price, scale),
+      percent: withPercent && percentBase !== null ? ((price - percentBase) / percentBase) * 100 : null,
+    })
+  }
+  return rows
+}
+
 /** One input bar: only the prices are needed for the geometry helpers. */
 export interface PriceBar {
   high: number
@@ -128,6 +167,36 @@ export function tickDigitsFor(code: string, name = '', price = 0): number {
 /** Smallest price increment for the instrument (1 unit of its display precision). */
 export function tickFor(code: string, name = '', price = 0): number {
   return Math.pow(10, -tickDigitsFor(code, name, price))
+}
+
+/** One intraday bar's turnover/volume inputs for the average-price line. */
+export interface AveragePriceBar {
+  /** Turnover in 元; undefined when the source does not provide it. */
+  amount?: number
+  /** Volume in 手 (A-share lots). */
+  volume: number
+}
+
+/**
+ * Intraday average price (分时均价) = cumulative turnover / cumulative volume,
+ * where volume is converted from 手 to shares (×100). Returns null — never an
+ * estimate — when a bar lacks turnover or when the totals are degenerate
+ * (zero volume). All bars must carry turnover: a partial sum would silently
+ * misrepresent the day's average.
+ */
+export function calcIntradayAverage(bars: AveragePriceBar[]): number | null {
+  if (bars.length === 0) return null
+  let amount = 0
+  let volume = 0
+  for (const bar of bars) {
+    if (typeof bar.amount !== 'number' || !Number.isFinite(bar.amount) || bar.amount <= 0) return null
+    if (!Number.isFinite(bar.volume) || bar.volume <= 0) return null
+    amount += bar.amount
+    volume += bar.volume
+  }
+  if (!(amount > 0) || !(volume > 0)) return null
+  const average = amount / (volume * 100)
+  return Number.isFinite(average) && average > 0 ? average : null
 }
 
 /**

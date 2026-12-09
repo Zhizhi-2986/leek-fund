@@ -1,6 +1,7 @@
 /**
  * Durable state for dsh-leek-fund: watchlist stocks, two-level groups,
- * holding/watch marks and the status-bar stock subset.
+ * holding/watch marks, the status-bar stock subset, lightweight positions
+ * (cost/share count), pinned ticker codes and display preferences.
  *
  * The schema and normalization rules are ported from the Hermes plugin backend
  * (dashboard/plugin_api.py, STATE_VERSION = 2) so the data stays semantically
@@ -12,9 +13,42 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { Category, Group, State } from './types.js'
+import { validatePosition } from './position.js'
+import {
+  DEFAULT_PREFERENCES,
+  DEFAULT_TICKER_CODES,
+  MAX_TICKER_CODES,
+  normalizeColorScheme,
+  normalizePreferences,
+  normalizeRowDensity,
+  normalizeTickerCode,
+  normalizeTickerCodes,
+} from './preferences.js'
+import type { Category, DisplayPreferences, Group, Position, State } from './types.js'
 
 export const STATE_VERSION = 2
+
+/**
+ * Classified state-file failure. `code` travels through the HTTP API and the
+ * model tools so callers can tell "file missing" (defaults), "file broken"
+ * (must not be overwritten) and "write failed" (previous file intact) apart.
+ */
+export type StateErrorCode = 'state_unreadable' | 'state_invalid' | 'state_write_failed'
+
+export class StateError extends Error {
+  constructor(
+    public readonly code: StateErrorCode,
+    message: string,
+    options?: { cause?: unknown }
+  ) {
+    super(message, options)
+    this.name = 'StateError'
+  }
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 export const DEFAULT_STOCKS = [
   'sh000001',
@@ -36,6 +70,9 @@ export function defaultState(): State {
     watchCodes: [],
     focusCodes: [],
     statusBarStockCodes: [],
+    positions: {},
+    tickerCodes: [...DEFAULT_TICKER_CODES],
+    preferences: { ...DEFAULT_PREFERENCES },
   }
 }
 
@@ -121,6 +158,22 @@ function normalizeGroups(raw: unknown, stocks: Set<string>): Group[] {
   return result
 }
 
+/** Keep only positions whose code is in the watchlist and whose numbers are
+ * positive and finite; invalid entries are dropped instead of breaking loads. */
+function normalizePositions(raw: unknown, stocks: Set<string>): Record<string, Position> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  const result: Record<string, Position> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const code = normalizeCode(key)
+    if (!code || !stocks.has(code)) continue
+    const source = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : undefined
+    if (!source) continue
+    const validated = validatePosition(source.costPrice ?? source.cost_price, source.shares)
+    if (validated.ok) result[code] = validated.position
+  }
+  return result
+}
+
 /** Clean an arbitrary parsed value into a valid State. Accepts both the
  * snake_case disk format and the camelCase in-memory shape. */
 export function normalizeState(raw: unknown): State {
@@ -154,6 +207,15 @@ export function normalizeState(raw: unknown): State {
     watchCodes: normalizeSubset('watch_codes', 'watchCodes'),
     focusCodes: normalizeSubset('focus_codes', 'focusCodes'),
     statusBarStockCodes: normalizeSubset('status_bar_stock_codes', 'statusBarStockCodes'),
+    positions: normalizePositions(source.positions, stockSet),
+    // An absent list keeps the built-in indices; an explicitly empty list is
+    // preserved (the user unpinned every index).
+    tickerCodes: Array.isArray(source.tickerCodes)
+      ? normalizeTickerCodes(source.tickerCodes).slice(0, MAX_TICKER_CODES)
+      : Array.isArray(source.ticker_codes)
+        ? normalizeTickerCodes(source.ticker_codes).slice(0, MAX_TICKER_CODES)
+        : [...DEFAULT_TICKER_CODES],
+    preferences: normalizePreferences(source.preferences),
   }
 
   // A-share stocks that belong to no group and carry no mark are surfaced in
@@ -178,8 +240,15 @@ function validateStateDocument(value: unknown): void {
     if (!Array.isArray(field) || field.some((item) => typeof item !== 'string')) throw new Error(`invalid state field: ${key}`)
   }
   validateArray(source, 'stocks', true)
-  for (const key of ['holdingCodes', 'holding_codes', 'watchCodes', 'watch_codes', 'focusCodes', 'focus_codes', 'statusBarStockCodes', 'status_bar_stock_codes']) {
+  for (const key of ['holdingCodes', 'holding_codes', 'watchCodes', 'watch_codes', 'focusCodes', 'focus_codes', 'statusBarStockCodes', 'status_bar_stock_codes', 'tickerCodes', 'ticker_codes']) {
     validateArray(source, key)
+  }
+  for (const key of ['positions', 'preferences']) {
+    const field = source[key]
+    if (field === undefined) continue
+    if (typeof field !== 'object' || field === null || Array.isArray(field)) {
+      throw new Error(`invalid state field: ${key}`)
+    }
   }
   if (source.groups === undefined) return
   if (!Array.isArray(source.groups)) throw new Error('invalid state field: groups')
@@ -200,23 +269,54 @@ async function readJson(path: string, fallback: () => State): Promise<State> {
   try {
     text = await readFile(path, 'utf8')
   } catch (error) {
+    // A missing file is the documented first-use case: defaults are returned
+    // and only a successful mutation creates the file.
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fallback()
-    throw error
+    throw new StateError(
+      'state_unreadable',
+      `无法读取状态文件 ${path}：${describeError(error)}。为避免覆盖数据，本次操作已取消，原文件保持不变。`,
+      { cause: error }
+    )
   }
-  const value: unknown = JSON.parse(text)
-  validateStateDocument(value)
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch (error) {
+    throw new StateError(
+      'state_invalid',
+      `状态文件 ${path} 不是有效 JSON：${describeError(error)}。为避免覆盖数据，本次操作已取消，请修复或备份后删除该文件。`,
+      { cause: error }
+    )
+  }
+  try {
+    validateStateDocument(value)
+  } catch (error) {
+    throw new StateError(
+      'state_invalid',
+      `状态文件 ${path} 结构无效：${describeError(error)}。为避免覆盖数据，本次操作已取消。`,
+      { cause: error }
+    )
+  }
   return normalizeState(value)
 }
 
 async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true })
-  const temporary = `${path}.${randomUUID()}.tmp`
   try {
-    await writeFile(temporary, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-    await rename(temporary, path)
+    await mkdir(dirname(path), { recursive: true })
+    const temporary = `${path}.${randomUUID()}.tmp`
+    try {
+      await writeFile(temporary, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      await rename(temporary, path)
+    } catch (error) {
+      await rmQuiet(temporary)
+      throw error
+    }
   } catch (error) {
-    await rmQuiet(temporary)
-    throw error
+    throw new StateError(
+      'state_write_failed',
+      `无法写入状态文件 ${path}：${describeError(error)}。原文件未被替换。`,
+      { cause: error }
+    )
   }
 }
 
@@ -264,8 +364,17 @@ async function acquireStateLock(lock: DatabaseSync): Promise<void> {
 }
 
 async function serializeState<T>(path: string, operation: () => Promise<T>): Promise<T> {
-  await mkdir(dirname(path), { recursive: true })
-  const canonicalPath = join(await realpath(dirname(path)), basename(path))
+  let canonicalPath: string
+  try {
+    await mkdir(dirname(path), { recursive: true })
+    canonicalPath = join(await realpath(dirname(path)), basename(path))
+  } catch (error) {
+    throw new StateError(
+      'state_write_failed',
+      `无法准备状态目录 ${dirname(path)}：${describeError(error)}。原文件未被修改。`,
+      { cause: error }
+    )
+  }
   const previous = stateQueues.get(canonicalPath) ?? Promise.resolve()
   let release!: () => void
   const current = new Promise<void>((resolve) => { release = resolve })
@@ -274,16 +383,25 @@ async function serializeState<T>(path: string, operation: () => Promise<T>): Pro
   try {
     // SQLite owns an OS-backed lock which is released if a host process exits.
     // Lock contention is retried asynchronously so other requests can run.
-    const lock = new DatabaseSync(`${canonicalPath}.lock`)
+    let lock: DatabaseSync
     try {
+      lock = new DatabaseSync(`${canonicalPath}.lock`)
       await acquireStateLock(lock)
-      try {
-        return await operation()
-      } finally {
-        lock.exec('ROLLBACK')
-      }
+    } catch (error) {
+      throw new StateError(
+        'state_write_failed',
+        `无法锁定状态文件 ${path}（可能正被其他进程占用）：${describeError(error)}。原文件未被修改。`,
+        { cause: error }
+      )
+    }
+    try {
+      return await operation()
     } finally {
-      lock.close()
+      try {
+        lock.exec('ROLLBACK')
+      } finally {
+        lock.close()
+      }
     }
   } finally {
     release()
@@ -381,18 +499,17 @@ export function moveStockToGroup(state: State, code: string, groupId?: string): 
   if (!state.stocks.includes(normalized)) {
     return { ok: false, error: `股票不在自选列表中: ${normalized}`, state }
   }
+  // Validate the target before touching any group so a rejected move leaves
+  // the in-memory state unchanged as well.
+  const target = groupId ? state.groups.find((group) => group.id === groupId) : undefined
+  if (groupId && !target) return { ok: false, error: `分组不存在: ${groupId}`, state }
+  if (target && categoryOf(normalized) !== target.category) {
+    return { ok: false, error: `股票与目标分组市场不一致`, state }
+  }
   for (const group of state.groups) {
     group.stockCodes = group.stockCodes.filter((item) => item !== normalized)
   }
-  if (groupId) {
-    const target = state.groups.find((group) => group.id === groupId)
-    if (!target) return { ok: false, error: `分组不存在: ${groupId}`, state }
-    const category = categoryOf(normalized)
-    if (category !== target.category) {
-      return { ok: false, error: `股票与目标分组市场不一致`, state }
-    }
-    target.stockCodes.push(normalized)
-  }
+  if (target) target.stockCodes.push(normalized)
   return { ok: true, state }
 }
 
@@ -433,9 +550,91 @@ export function removeStock(state: State, code: string): MutationResult {
   state.watchCodes = state.watchCodes.filter((item) => item !== normalized)
   state.focusCodes = state.focusCodes.filter((item) => item !== normalized)
   state.statusBarStockCodes = state.statusBarStockCodes.filter((item) => item !== normalized)
+  if (state.positions) delete state.positions[normalized]
   for (const group of state.groups) {
     group.stockCodes = group.stockCodes.filter((item) => item !== normalized)
   }
+  return { ok: true, state }
+}
+
+/** Set (or replace) one stock's holding cost & share count. */
+export function setPosition(
+  state: State,
+  code: string,
+  costPrice: unknown,
+  shares: unknown
+): MutationResult {
+  const normalized = normalizeCode(code)
+  if (!normalized) return { ok: false, error: `无效股票代码: ${code}`, state }
+  if (!state.stocks.includes(normalized)) {
+    return { ok: false, error: `股票不在自选列表中: ${normalized}`, state }
+  }
+  const validated = validatePosition(costPrice, shares)
+  if (!validated.ok) return { ok: false, error: validated.error, state }
+  state.positions = { ...(state.positions ?? {}), [normalized]: validated.position }
+  return { ok: true, state }
+}
+
+/** Remove one stock's persisted position; a stock without one is a no-op. */
+export function clearPosition(state: State, code: string): MutationResult {
+  const normalized = normalizeCode(code)
+  if (!normalized) return { ok: false, error: `无效股票代码: ${code}`, state }
+  if (!state.stocks.includes(normalized)) {
+    return { ok: false, error: `股票不在自选列表中: ${normalized}`, state }
+  }
+  if (state.positions && normalized in state.positions) {
+    const { [normalized]: _removed, ...rest } = state.positions
+    state.positions = rest
+  }
+  return { ok: true, state }
+}
+
+/** Merge a validated preference patch (color scheme / row density / privacy). */
+export function setPreferences(state: State, patch: unknown): MutationResult {
+  const source = (typeof patch === 'object' && patch !== null ? patch : {}) as Record<string, unknown>
+  const next: DisplayPreferences = { ...DEFAULT_PREFERENCES, ...(state.preferences ?? {}) }
+  if ('colorScheme' in source && source.colorScheme !== undefined) {
+    if (source.colorScheme !== 'red-up' && source.colorScheme !== 'green-up') {
+      return { ok: false, error: `无效配色方案: ${String(source.colorScheme)}`, state }
+    }
+    next.colorScheme = normalizeColorScheme(source.colorScheme)
+  }
+  if ('rowDensity' in source && source.rowDensity !== undefined) {
+    if (source.rowDensity !== 'comfortable' && source.rowDensity !== 'compact') {
+      return { ok: false, error: `无效行密度: ${String(source.rowDensity)}`, state }
+    }
+    next.rowDensity = normalizeRowDensity(source.rowDensity)
+  }
+  if ('privacyMode' in source && source.privacyMode !== undefined) {
+    if (typeof source.privacyMode !== 'boolean') {
+      return { ok: false, error: `无效隐私模式: ${String(source.privacyMode)}`, state }
+    }
+    next.privacyMode = source.privacyMode
+  }
+  state.preferences = next
+  return { ok: true, state }
+}
+
+/**
+ * Replace the pinned top-ticker code list. Codes are validated and
+ * deduplicated; an invalid code fails the whole request so a typo cannot
+ * silently drop a pinned index.
+ */
+export function setTickerCodes(state: State, codes: unknown): MutationResult {
+  if (!Array.isArray(codes)) return { ok: false, error: 'tickerCodes 必须为代码数组', state }
+  const invalid = codes.filter((code) => normalizeTickerCode(code) === '')
+  if (invalid.length > 0) {
+    return {
+      ok: false,
+      error: `包含无效的行情代码（支持 A 股 sh/sz/bj 与 b_/int_ 指数）: ${invalid.map(String).join(', ')}`,
+      state,
+    }
+  }
+  const normalized = normalizeTickerCodes(codes)
+  if (normalized.length > MAX_TICKER_CODES) {
+    return { ok: false, error: `最多固定 ${MAX_TICKER_CODES} 个代码`, state }
+  }
+  state.tickerCodes = normalized
   return { ok: true, state }
 }
 
@@ -474,17 +673,24 @@ export function reorderStock(
     return { ok: false, error: `股票不在自选列表中: ${normalized}`, state }
   }
   const before = beforeCode ? normalizeCode(beforeCode) : undefined
+  // An anchor that was provided but is not a valid code must fail loudly:
+  // silently appending would misreport a rejected reorder as success.
+  if (beforeCode && !before) {
+    return { ok: false, error: `无效的目标位置代码: ${beforeCode}`, state }
+  }
   if (targetGroupId) {
     const target = state.groups.find((group) => group.id === targetGroupId)
     if (!target) return { ok: false, error: `分组不存在: ${targetGroupId}`, state }
     if (categoryOf(normalized) !== target.category) {
       return { ok: false, error: '股票与目标分组市场不一致', state }
     }
+    // Validate the anchor before removing the stock from its current groups,
+    // so a rejected reorder cannot leave a partially mutated state.
+    if (before && !target.stockCodes.includes(before) && before !== normalized) {
+      return { ok: false, error: `目标位置不在目标分组: ${before}`, state }
+    }
     for (const group of state.groups) {
       group.stockCodes = group.stockCodes.filter((item) => item !== normalized)
-    }
-    if (before && !target.stockCodes.includes(before)) {
-      return { ok: false, error: `目标位置不在目标分组: ${before}`, state }
     }
     target.stockCodes = moveWithin(target.stockCodes, normalized, before)
     return { ok: true, state }
@@ -519,6 +725,9 @@ export function reorderGroup(state: State, id: string, beforeId?: string): Mutat
   const parentKey = target.parentId ?? ''
   const siblings = state.groups.filter((group) => (group.parentId ?? '') === parentKey)
   const before = beforeId ? state.groups.find((group) => group.id === beforeId) : undefined
+  if (beforeId && !before) {
+    return { ok: false, error: `目标分组不存在: ${beforeId}`, state }
+  }
   if (before && (before.parentId ?? '') !== parentKey) {
     return { ok: false, error: '只能与同级分组排序', state }
   }
@@ -543,6 +752,9 @@ export function reorderMark(
     return { ok: false, error: `股票不在${mark === 'holding' ? '持仓' : mark === 'watch' ? '关注' : '重点关注'}列表中: ${normalized}`, state }
   }
   const before = beforeCode ? normalizeCode(beforeCode) : undefined
+  if (beforeCode && !before) {
+    return { ok: false, error: `无效的目标位置代码: ${beforeCode}`, state }
+  }
   if (before && before !== normalized && !list.includes(before)) {
     return { ok: false, error: '目标位置不在同一列表中', state }
   }

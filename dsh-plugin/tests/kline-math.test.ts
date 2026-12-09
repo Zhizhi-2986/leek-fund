@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   barExtremes,
   buildPriceScale,
+  chartAxisRows,
   extremeMismatch,
   maSeries,
   priceToY,
@@ -126,5 +127,35 @@ describe('tick helpers', () => {
   it('derives the tick from digits', () => {
     assert.equal(tickFor('sh510300', '沪深300ETF', 3.8), 0.001)
     assert.equal(tickFor('sz000001', '平安银行', 10.2), 0.01)
+  })
+})
+
+describe('chartAxisRows', () => {
+  it('always exposes price rows and maps them through the same scale', () => {
+    const scale = buildPriceScale(18, 21, 20, 400)
+    const rows = chartAxisRows(scale, 5, 20, false)
+    assert.equal(rows.length, 6)
+    assert.equal(rows[0]!.price, scale.max)
+    assert.equal(rows[5]!.price, scale.min)
+    for (const row of rows) {
+      assert.equal(row.percent, null, 'non-分时 periods must not show percentages')
+      assert.ok(Math.abs(yToPrice(row.y, scale) - row.price) < 1e-9)
+    }
+  })
+
+  it('adds percent ticks referenced to 昨收 only when requested', () => {
+    const scale = buildPriceScale(9.5, 10.5, 20, 400)
+    const rows = chartAxisRows(scale, 5, 10, true)
+    assert.equal(rows[0]!.percent, (scale.max - 10) / 10 * 100)
+    assert.equal(rows[5]!.percent, (scale.min - 10) / 10 * 100)
+    assert.ok(rows[0]!.percent! > 0 && rows[5]!.percent! < 0)
+  })
+
+  it('omits percent when the reference close is missing or invalid', () => {
+    const scale = buildPriceScale(18, 21, 20, 400)
+    for (const yestclose of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const rows = chartAxisRows(scale, 5, yestclose, true)
+      assert.ok(rows.every((row) => row.percent === null))
+    }
   })
 })

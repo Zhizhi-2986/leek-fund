@@ -8,20 +8,25 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { createPortal } from 'react-dom'
 import { displayPrice, formatPercent } from '../quote.js'
 import { marketStatus } from '../market-status.js'
-import { categoryOf, fetchSnapshot, mutate, reorder, type Snapshot } from './api.js'
+import { colorSchemeClass, normalizePreferences, rowDensityClass } from '../preferences.js'
+import { categoryOf, fetchAlertRules, fetchSnapshot, mutate, reorder, type Snapshot } from './api.js'
 import { MoveDialog } from './MoveDialog.js'
 import { ConfirmDialog } from './ConfirmDialog.js'
+import { PositionDialog } from './PositionDialog.js'
 import { PromptDialog } from './PromptDialog.js'
+import { SettingsDialog } from './SettingsDialog.js'
 import { StockDetailPane } from './StockDetail.js'
 import { AlertPanel } from './AlertPanel.js'
 import { PlusIcon, RefreshIcon } from './icons.js'
 import { SearchDialog } from './SearchDialog.js'
 import { TopTicker } from './TopTicker.js'
 import { startVisiblePolling } from './visible-polling.js'
-import type { Group, Quote, SpeedRankingItem } from './types.js'
+import type { DisplayPreferences, Group, Position, Quote, SpeedRankingItem } from './types.js'
 import s from './styles.module.css'
 
 const REFRESH_MS = 3_000
+/** Closed/holiday sessions change slowly; poll less often but still recover. */
+const CLOSED_REFRESH_MS = 30_000
 
 /**
  * Expanded group keys per tab id: the official right Sidebar keeps no per-tab
@@ -87,10 +92,28 @@ interface GroupConfirm {
   groupId: string
 }
 
+/** Delete-stock confirm dialog state, including linked alert-rule count. */
+interface StockConfirm {
+  title: string
+  message: string
+  code: string
+}
+
 function priceClass(percent: number): string {
   if (percent > 0) return s.up
   if (percent < 0) return s.down
   return s.flat
+}
+
+function timeLabel(epoch: number | null): string {
+  if (epoch === null) return '--'
+  return new Date(epoch).toLocaleTimeString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
 }
 
 /** Direction mark for the low-key color scheme (▲ up / ▼ down). */
@@ -163,6 +186,10 @@ export function StockTreeView({
   const [selected, setSelected] = useState<{ code: string; name: string } | null>(null)
   const [alertTarget, setAlertTarget] = useState<string>()
   const [alertOpen, setAlertOpen] = useState(false)
+  const [positionTarget, setPositionTarget] = useState<{ code: string; name: string } | null>(null)
+  const [stockConfirm, setStockConfirm] = useState<StockConfirm | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null)
   const alertTriggerRef = useRef<HTMLButtonElement | null>(null)
   const closeAlert = useCallback(() => {
     setAlertOpen(false)
@@ -179,6 +206,7 @@ export function StockTreeView({
       if (controller.signal.aborted) return
       setSnapshot(data)
       setClock(Date.now())
+      setLastSuccessAt(Date.now())
       setLoadFailed(false)
       setError(null)
 
@@ -189,10 +217,13 @@ export function StockTreeView({
     }
   }, [])
 
+  // Poll quickly during a session, slowly while the market is closed. The
+  // status comes from the host's honest freshness classification.
+  const refreshMs = snapshot?.quoteStatus?.freshness === 'market-closed' ? CLOSED_REFRESH_MS : REFRESH_MS
   useEffect(() => {
     if (!visible) return
-    return startVisiblePolling(() => void load(), () => abortRef.current?.abort(), REFRESH_MS)
-  }, [visible, load])
+    return startVisiblePolling(() => void load(), () => abortRef.current?.abort(), refreshMs)
+  }, [visible, load, refreshMs])
 
   // Keep the expansion set beside the tab: the docked body unmounts while
   // another tab of the pane is active, the tab record does not.
@@ -213,6 +244,20 @@ export function StockTreeView({
     for (const quote of snapshot?.quotes ?? []) map.set(quote.code, quote)
     return map
   }, [snapshot])
+
+  // Close the detail pane when the selected stock disappears from the
+  // watchlist (removed here, by a model tool, or by another window).
+  useEffect(() => {
+    if (!selected || !snapshot) return
+    if (!snapshot.state.stocks.includes(selected.code)) setSelected(null)
+  }, [selected, snapshot])
+
+  const preferences = useMemo<Required<DisplayPreferences>>(
+    () => normalizePreferences(snapshot?.state.preferences),
+    [snapshot]
+  )
+  const positions: Record<string, Position> = snapshot?.state.positions ?? {}
+  const quoteStatus = snapshot?.quoteStatus
 
   const tree = useMemo(() => {
     if (!snapshot) return null
@@ -278,10 +323,17 @@ export function StockTreeView({
         action: () => void runMutate('mark', { code, mark: 'holding', value: !isHolding }),
       },
       {
+        label: positions[code] ? '修改持仓…' : '设置持仓…',
+        action: () => setPositionTarget({ code, name }),
+      },
+      ...(positions[code]
+        ? [{ label: '清除持仓', action: () => void runMutate('positionClear', { code }) }]
+        : []),
+      {
         label: inTicker ? '移出平铺条' : '加入平铺条',
         action: () => void runMutate('statusBar', { code, value: !inTicker }),
       },
-      { label: '删除', danger: true, action: () => void runMutate('remove', { code }) },
+      { label: '删除', danger: true, action: () => void confirmDeleteStock(code, name) },
     ]
     openMenu(event.clientX, event.clientY, items)
   }
@@ -301,7 +353,7 @@ export function StockTreeView({
             action: () => {
               setGroupConfirm({
                 title: `删除分组「${group.name}」`,
-                message: '组内股票将回到未分组。',
+                message: '组内股票将回到未分组，关联提醒规则与持仓记录保留。',
                 groupId: group.id,
               })
             },
@@ -328,7 +380,7 @@ export function StockTreeView({
         action: () => {
           setGroupConfirm({
             title: `删除分组「${group.name}」及其二级分组`,
-            message: '组内股票将回到未分组。',
+            message: '组内股票将回到未分组，关联提醒规则与持仓记录保留。',
             groupId: group.id,
           })
         },
@@ -337,10 +389,11 @@ export function StockTreeView({
     openMenu(event.clientX, event.clientY, items)
   }
 
-  async function runMutate(op: string, args: Record<string, unknown>): Promise<void> {
+  async function runMutate(op: string, args: Record<string, unknown>): Promise<boolean> {
     try {
       const res = await mutate(op, args)
       await load()
+      if (res.data?.warning) showError(res.data.warning)
       if (op === 'groupCreate') {
         const id = res.data?.id
         if (id) {
@@ -354,9 +407,39 @@ export function StockTreeView({
           })
         }
       }
+      return true
     } catch (err) {
+      // The previous UI/state is kept: `load()` is not called on failure.
       showError(String(err))
+      return false
     }
+  }
+
+  /**
+   * Delete confirmation names the linked alert rules explicitly: the host
+   * removes those rules together with the stock (trigger history is kept).
+   * If the rule list cannot be read, the confirmation still appears without
+   * claiming a count.
+   */
+  async function confirmDeleteStock(code: string, name: string): Promise<void> {
+    let ruleCount: number | undefined
+    try {
+      const rules = await fetchAlertRules()
+      ruleCount = rules.rules.filter((rule) => rule.code === code).length
+    } catch {
+      ruleCount = undefined
+    }
+    const alertText =
+      ruleCount === undefined
+        ? '关联提醒规则的处理状态未知。'
+        : ruleCount > 0
+          ? `将同时删除该股票的 ${ruleCount} 条提醒规则（历史触发记录保留）。`
+          : '该股票没有关联的提醒规则。'
+    setStockConfirm({
+      title: `删除自选「${name}」`,
+      message: `将从自选列表、分组和持仓/关注标记中移除。${alertText}`,
+      code,
+    })
   }
 
   // ── drag & drop ─────────────────────────────────────────────────────────
@@ -599,9 +682,22 @@ export function StockTreeView({
     return group.stockCodes.filter((code) => categoryOf(code) === 'A')
   }
 
+  const rootClass = [
+    s.root,
+    s[colorSchemeClass(preferences.colorScheme)],
+    s[rowDensityClass(preferences.rowDensity)],
+    preferences.privacyMode ? s.privacyMode : '',
+  ].filter(Boolean).join(' ')
+  const freshnessText = quoteStatus?.label ?? (lastSuccessAt ? '已更新' : '加载中')
+  const freshnessTone = quoteStatus?.freshness === 'upstream-failed'
+    ? s.freshnessFailed
+    : quoteStatus?.freshness === 'stale' || (quoteStatus?.missingCodes.length ?? 0) > 0
+      ? s.freshnessStale
+      : ''
+
   return (
-    <div className={s.root}>
-      <TopTicker quotes={snapshot?.indexQuotes ?? []} />
+    <div className={rootClass}>
+      <TopTicker quotes={snapshot?.indexQuotes ?? []} status={snapshot?.indexQuoteStatus} />
       <div className={s.toolbar}>
         <button className={s.addButton} onClick={() => setSearchOpen(true)}>
           <PlusIcon /> 添加股票
@@ -614,6 +710,23 @@ export function StockTreeView({
         <button ref={alertTriggerRef} type="button" className={s.addButton} onClick={() => { setAlertTarget(undefined); setAlertOpen(true) }}>
           提醒
         </button>
+        <button type="button" className={s.addButton} onClick={() => setSettingsOpen(true)}>
+          设置
+        </button>
+        <span
+          className={`${s.freshness} ${freshnessTone}`}
+          title={[
+            quoteStatus?.error,
+            quoteStatus?.missingCodes.length ? `无数据: ${quoteStatus.missingCodes.join(', ')}` : '',
+            quoteStatus?.fromCache ? '本次来自 2 秒短缓存' : '',
+            quoteStatus?.deduped ? '与并发请求合并' : '',
+            lastSuccessAt ? `最近成功刷新 ${timeLabel(lastSuccessAt)}` : '',
+          ].filter(Boolean).join(' · ')}
+        >
+          行情 {freshnessText} · 最近成功 {timeLabel(lastSuccessAt)}
+          {quoteStatus?.fromCache ? ' · 缓存' : ''}
+          {quoteStatus && quoteStatus.missingCodes.length > 0 ? ` · 缺 ${quoteStatus.missingCodes.length} 个代码` : ''}
+        </span>
         <button className={s.refreshButton} title="刷新" onClick={() => void load()}>
           <RefreshIcon />
         </button>
@@ -671,9 +784,11 @@ export function StockTreeView({
             <StockDetailPane
               key={selected.code}
               code={selected.code}
-              name={selected.name}
+              name={quotes.get(selected.code)?.name ?? selected.name}
               tabKey={tabId}
               visible={visible}
+              position={positions[selected.code]}
+              preferences={preferences}
               onClose={() => setSelected(null)}
             />
           </div>
@@ -733,6 +848,40 @@ export function StockTreeView({
             setGroupConfirm(null)
           }}
           onCancel={() => setGroupConfirm(null)}
+        />
+      )}
+      {stockConfirm && (
+        <ConfirmDialog
+          title={stockConfirm.title}
+          message={stockConfirm.message}
+          confirmLabel="删除"
+          onConfirm={() => {
+            const removed = stockConfirm.code
+            void runMutate('remove', { code: removed }).then((ok) => {
+              if (ok && selected?.code === removed) setSelected(null)
+            })
+            setStockConfirm(null)
+          }}
+          onCancel={() => setStockConfirm(null)}
+        />
+      )}
+      {positionTarget && (
+        <PositionDialog
+          code={positionTarget.code}
+          name={positionTarget.name}
+          current={positions[positionTarget.code]}
+          onClose={() => setPositionTarget(null)}
+          onSaved={() => void load()}
+          onError={showError}
+        />
+      )}
+      {settingsOpen && (
+        <SettingsDialog
+          preferences={preferences}
+          tickerCodes={snapshot?.state.tickerCodes ?? []}
+          onClose={() => setSettingsOpen(false)}
+          onSaved={() => void load()}
+          onError={showError}
         />
       )}
       {menu && createPortal(

@@ -5,25 +5,25 @@
  * one canonical JSON return value, and a pure `output.render` that converts
  * the canonical value into model-facing text.
  */
-import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import { alertPath, createAlertStore, type AlertStore } from './alerts.js'
-import { fetchQuotes, formatQuoteLine } from './quote.js'
+import { describeQuoteDiagnostics, fetchQuotesWithDiagnostics } from './quote-service.js'
+import { formatQuoteLine } from './quote.js'
 import { searchAStocks } from './search.js'
 import {
   addStock,
   createGroup,
-  createStateStore,
   deleteGroup,
-  groupOf,
   moveStockToGroup,
   normalizeCode,
   removeStock,
   renameGroup,
   setMark,
+  StateError,
   type MutationResult,
   type StateStore,
 } from './state.js'
-import type { Quote, State } from './types.js'
+import type { Quote, QuoteFetchDiagnostics, State } from './types.js'
 
 export interface ToolDeps {
   store: StateStore
@@ -31,17 +31,36 @@ export interface ToolDeps {
   alerts?: AlertStore
 }
 
-/** Run a mutating operation through the store and surface its result. */
+interface MutationOutcome {
+  ok: boolean
+  error?: string
+  state?: State
+}
+
+function failureMessage(error: unknown): string {
+  if (error instanceof StateError) return `状态文件操作失败（${error.code}）：${error.message}`
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Run a mutating operation through the store and surface its result.
+ * A persistence failure (read error, write error, lock timeout) is NEVER
+ * reported as success: callers receive `ok: false` with a readable message.
+ */
 async function runMutation(
   store: StateStore,
   mutator: (state: State) => MutationResult
-): Promise<MutationResult> {
-  let result!: MutationResult
-  await store.mutate((state) => {
-    result = mutator(state)
-    return result
-  })
-  return result
+): Promise<MutationOutcome> {
+  try {
+    let result!: MutationResult
+    const persisted = await store.mutate((state) => {
+      result = mutator(state)
+      return result
+    })
+    return { ok: result.ok, error: result.error, state: result.ok ? persisted : result.state }
+  } catch (error) {
+    return { ok: false, error: failureMessage(error) }
+  }
 }
 
 /** Merge an AbortController signal with the execution signal. */
@@ -100,10 +119,54 @@ const groupObjectSchema = {
   },
 }
 
-function renderQuotes(value: { quotes: Quote[]; failed: string[] }): string {
+const quoteDiagnosticsSchema = {
+  type: 'object' as const,
+  required: true as const,
+  additionalProperties: false,
+  properties: {
+    status: { type: 'string' as const, required: true as const, description: 'ok / partial / failed' },
+    source: { type: 'string' as const, required: true as const, description: '行情来源' },
+    fetchedAt: { type: 'string' as const, required: true as const, description: '上游取数时间（ISO）' },
+    fromCache: { type: 'boolean' as const, required: true as const, description: '是否来自 2 秒短缓存' },
+    deduped: { type: 'boolean' as const, required: true as const, description: '是否合并了并发相同请求' },
+    failureKind: { type: 'string' as const, description: 'upstream / network / empty' },
+    error: { type: 'string' as const, description: '失败原因' },
+    missingCodes: {
+      type: 'array' as const,
+      required: true as const,
+      items: { type: 'string' as const },
+      description: '无有效数据的代码',
+    },
+  },
+}
+
+function renderQuotes(value: {
+  quotes: Quote[]
+  failed: string[]
+  diagnostics: {
+    status: string
+    source: string
+    fetchedAt: string
+    fromCache: boolean
+    deduped: boolean
+    failureKind?: string
+    error?: string
+    missingCodes: string[]
+  }
+}): string {
   const lines = value.quotes.map((quote) => formatQuoteLine(quote))
+  const detail = describeQuoteDiagnostics(value.diagnostics as QuoteFetchDiagnostics)
+  const meta = [
+    `数据时间 ${new Date(value.diagnostics.fetchedAt).toLocaleTimeString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      hour12: false,
+    })}`,
+    detail,
+    value.diagnostics.error,
+  ].filter(Boolean).join(' · ')
   const failed = value.failed.length > 0 ? `\n无数据代码: ${value.failed.join(', ')}` : ''
-  return `【实时行情】\n${lines.join('\n')}${failed}`
+  const header = value.diagnostics.status === 'failed' ? '【实时行情获取失败】' : '【实时行情】'
+  return `${header}\n${lines.join('\n')}${failed}\n(${meta})`
 }
 
 export function defineTools(deps: ToolDeps) {
@@ -139,16 +202,40 @@ export function defineTools(deps: ToolDeps) {
               items: { type: 'string' },
               description: '无法获取行情的代码',
             },
+            diagnostics: quoteDiagnosticsSchema,
           },
         },
         render: (args, value) => [{ type: 'text', text: renderQuotes(value) }],
       },
       async execute(args, exec) {
-        const state = await store.load()
+        let state: State
+        try {
+          state = await store.load()
+        } catch (error) {
+          return {
+            quotes: [],
+            failed: [],
+            diagnostics: {
+              status: 'failed',
+              source: 'sina',
+              fetchedAt: new Date().toISOString(),
+              fromCache: false,
+              deduped: false,
+              error: failureMessage(error),
+              missingCodes: [],
+            },
+          }
+        }
         const codes = args.codes && args.codes.length > 0 ? args.codes : state.stocks
-        const quotes = await fetchQuotes(codes, timeoutMs, mergeSignal(exec.signal))
-        const failed = codes.filter((code) => !quotes.has(code))
-        return { quotes: [...quotes.values()], failed }
+        const result = await fetchQuotesWithDiagnostics(codes, {
+          timeoutMs,
+          signal: mergeSignal(exec.signal),
+        })
+        return {
+          quotes: result.quotes,
+          failed: result.diagnostics.missingCodes,
+          diagnostics: result.diagnostics,
+        }
       },
     }),
 
@@ -205,9 +292,25 @@ export function defineTools(deps: ToolDeps) {
             groups: { type: 'array', required: true, items: groupObjectSchema, description: '自定义分组' },
             holdingCodes: { type: 'array', required: true, items: { type: 'string' }, description: '持仓标记股票' },
             watchCodes: { type: 'array', required: true, items: { type: 'string' }, description: '关注标记股票' },
+            positions: {
+              type: 'array',
+              required: true,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  code: { type: 'string', required: true },
+                  costPrice: { type: 'number', required: true, description: '成本价（元）' },
+                  shares: { type: 'number', required: true, description: '持仓数量' },
+                },
+              },
+              description: '已设置的成本与持仓数量',
+            },
+            error: { type: 'string', description: '读取失败原因' },
           },
         },
         render: (_args, value) => {
+          if (value.error) return [{ type: 'text', text: `读取自选股失败：${value.error}` }]
           const lines: string[] = [`自选股(${value.stocks.length}): ${value.stocks.join(' ')}`]
           if (value.groups.length > 0) {
             const topLevel = value.groups.filter((group) => !group.parentId)
@@ -223,16 +326,37 @@ export function defineTools(deps: ToolDeps) {
           }
           lines.push(`持仓(${value.holdingCodes.length}): ${value.holdingCodes.join(' ') || '无'}`)
           lines.push(`关注(${value.watchCodes.length}): ${value.watchCodes.join(' ') || '无'}`)
+          if (value.positions.length > 0) {
+            lines.push(
+              `持仓成本: ${value.positions.map((item) => `${item.code} ${item.shares}股@${item.costPrice}`).join('; ')}`
+            )
+          }
           return [{ type: 'text', text: `【自选股列表】\n${lines.join('\n')}` }]
         },
       },
       async execute() {
-        const state = await store.load()
-        return {
-          stocks: state.stocks,
-          groups: state.groups,
-          holdingCodes: state.holdingCodes,
-          watchCodes: state.watchCodes,
+        try {
+          const state = await store.load()
+          return {
+            stocks: state.stocks,
+            groups: state.groups,
+            holdingCodes: state.holdingCodes,
+            watchCodes: state.watchCodes,
+            positions: Object.entries(state.positions ?? {}).map(([code, position]) => ({
+              code,
+              costPrice: position.costPrice,
+              shares: position.shares,
+            })),
+          }
+        } catch (error) {
+          return {
+            stocks: [],
+            groups: [],
+            holdingCodes: [],
+            watchCodes: [],
+            positions: [],
+            error: failureMessage(error),
+          }
         }
       },
     }),
@@ -279,17 +403,30 @@ export function defineTools(deps: ToolDeps) {
             code: { type: 'string', required: true, description: '规范化后的股票代码' },
             ok: { type: 'boolean', required: true, description: '是否成功' },
             error: { type: 'string', description: '失败原因' },
+            warning: { type: 'string', description: '自选已删除但关联提醒清理失败' },
           },
         },
         render: (_args, value) => [
-          { type: 'text', text: value.ok ? `已删除自选: ${value.code}` : `删除失败: ${value.error}` },
+          {
+            type: 'text',
+            text: value.ok
+              ? `已删除自选: ${value.code}${value.warning ? `（${value.warning}）` : ''}`
+              : `删除失败: ${value.error}`,
+          },
         ],
       },
       async execute(args) {
         const result = await runMutation(store, (state) => removeStock(state, args.code))
         const code = normalizeCode(args.code)
-        if (result.ok && code) await alerts.deleteRulesForCode(code)
-        return { code: code || args.code, ok: result.ok, error: result.error }
+        let warning: string | undefined
+        if (result.ok && code) {
+          try {
+            await alerts.deleteRulesForCode(code)
+          } catch (error) {
+            warning = `关联提醒规则清理失败：${failureMessage(error)}`
+          }
+        }
+        return { code: code || args.code, ok: result.ok, error: result.error, warning }
       },
     }),
 
@@ -331,10 +468,16 @@ export function defineTools(deps: ToolDeps) {
       async execute(args) {
         const category = args.category ?? 'A'
         const result = await runMutation(store, (state) => createGroup(state, args.name, category, args.parentId))
-        if (!result.ok) {
-          return { id: '', name: args.name, category, ok: false, error: result.error }
+        const created = result.ok ? result.state?.groups.at(-1) : undefined
+        if (!result.ok || !created) {
+          return {
+            id: '',
+            name: args.name,
+            category,
+            ok: false,
+            error: result.error ?? '状态保存失败，分组未创建',
+          }
         }
-        const created = result.state.groups[result.state.groups.length - 1]
         return { id: created.id, name: created.name, category: created.category, parentId: created.parentId, ok: true }
       },
     }),
@@ -469,10 +612,19 @@ export function defineTools(deps: ToolDeps) {
       output: {
         schema: { type: 'object', additionalProperties: false, properties: {
           rules: { type: 'array', required: true, items: alertRuleSchema },
+          error: { type: 'string', description: '读取失败原因' },
         } },
-        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value.rules) }],
+        render: (_args, value) => [
+          { type: 'text', text: value.error ? `读取提醒规则失败: ${value.error}` : JSON.stringify(value.rules) },
+        ],
       },
-      async execute() { return { rules: await alerts.listRules() } },
+      async execute() {
+        try {
+          return { rules: await alerts.listRules() }
+        } catch (error) {
+          return { rules: [], error: failureMessage(error) }
+        }
+      },
     }),
 
     defineTool({
@@ -495,11 +647,15 @@ export function defineTools(deps: ToolDeps) {
       async execute(args) {
         try {
           const code = normalizeCode(args.code)
-          if (!code || !(await store.load()).stocks.includes(code)) {
+          const state = await store.load()
+          if (!code || !state.stocks.includes(code)) {
             return { ok: false, error: `股票不在自选列表中: ${String(args.code)}` }
           }
           return { ok: true, rule: await alerts.createRule(args) }
-        } catch (error) { if (error instanceof RangeError) return { ok: false, error: error.message }; throw error }
+        } catch (error) {
+          if (error instanceof RangeError) return { ok: false, error: error.message }
+          return { ok: false, error: failureMessage(error) }
+        }
       },
     }),
 
@@ -517,7 +673,10 @@ export function defineTools(deps: ToolDeps) {
         try {
           const removed = await alerts.deleteRule(args.id)
           return removed ? { ok: true } : { ok: false, error: '提醒规则不存在' }
-        } catch (error) { if (error instanceof RangeError) return { ok: false, error: error.message }; throw error }
+        } catch (error) {
+          if (error instanceof RangeError) return { ok: false, error: error.message }
+          return { ok: false, error: failureMessage(error) }
+        }
       },
     }),
   ]

@@ -40,6 +40,48 @@ export interface AlertStore {
   record(quotes: Map<string, Quote>, now: Date): Promise<AlertEvent[]>
 }
 
+/** Why the last monitor check did (or did not) evaluate rules. */
+export type AlertMonitorReason =
+  | 'stopped'
+  | 'market-closed'
+  | 'no-rules'
+  | 'source-failure'
+  | 'stale-quote'
+  | 'not-triggered'
+  | 'triggered'
+
+/** Host-side monitor status exposed through the alert API (client adds
+ * notification-permission state, which the host cannot observe). */
+export interface AlertMonitorStatus {
+  running: boolean
+  lastCheckAt?: string
+  lastError?: string
+  reason: AlertMonitorReason
+  reasonLabel: string
+  marketOpen: boolean
+  ruleCount: number
+  triggered: number
+  /** Enabled rules whose code the source did not return at all. */
+  missingCodes: string[]
+  /** Rules whose quote exists but is stale / outside a trading session. */
+  staleCodes: string[]
+}
+
+export interface AlertMonitorHandle {
+  (): void
+  getStatus(): AlertMonitorStatus
+}
+
+const REASON_LABELS: Record<AlertMonitorReason, string> = {
+  stopped: '提醒监控未运行',
+  'market-closed': '非交易时段，未检查行情',
+  'no-rules': '暂无启用的提醒规则',
+  'source-failure': '行情数据源失败，本轮未检查',
+  'stale-quote': '行情缺失或过期，未触发提醒',
+  'not-triggered': '已检查，未达到触发条件',
+  triggered: '已检查，有规则触发',
+}
+
 const MAX_RULES = 100
 const MAX_CLAIM = 50
 const MAX_QUOTE_AGE_MS = 5 * 60_000
@@ -223,23 +265,120 @@ export async function checkAlerts(store: AlertStore, quotes: Map<string, Quote>,
 
 /** One host timer, independent of the sidebar tab. Returned cleanup stops further polls. */
 export function startAlertMonitor(store: AlertStore, timeoutMs: number, onError: (error: unknown) => void,
-  intervalMs = 30_000, fetcher: typeof fetchQuotes = fetchQuotes, clock: () => Date = () => new Date()): () => void {
+  intervalMs = 30_000, fetcher: typeof fetchQuotes = fetchQuotes, clock: () => Date = () => new Date()): AlertMonitorHandle {
   let stopped = false
   let busy = false
+  let status: AlertMonitorStatus = {
+    running: true,
+    reason: 'stopped',
+    reasonLabel: REASON_LABELS.stopped,
+    marketOpen: false,
+    ruleCount: 0,
+    triggered: 0,
+    missingCodes: [],
+    staleCodes: [],
+  }
+  const publish = (patch: Partial<AlertMonitorStatus> & { reason: AlertMonitorReason }): void => {
+    status = {
+      ...status,
+      ...patch,
+      reasonLabel: REASON_LABELS[patch.reason],
+    }
+  }
   async function tick() {
-    if (stopped || busy || !tradingTime(clock())) return
+    if (stopped || busy) return
+    const now = clock()
+    const lastCheckAt = now.toISOString()
+    if (!tradingTime(now)) {
+      publish({ reason: 'market-closed', lastCheckAt, marketOpen: false, triggered: 0, missingCodes: [], staleCodes: [], lastError: undefined })
+      return
+    }
     busy = true
     try {
       const rules = await store.listRules()
       if (stopped) return
-      const codes = [...new Set(rules.filter((rule) => rule.enabled).map((rule) => rule.code))]
-      if (codes.length) {
-        const quotes = await fetcher(codes, timeoutMs)
-        if (!stopped) await checkAlerts(store, quotes, clock())
+      const enabled = rules.filter((rule) => rule.enabled)
+      if (enabled.length === 0) {
+        publish({ reason: 'no-rules', lastCheckAt, marketOpen: true, ruleCount: 0, triggered: 0, missingCodes: [], staleCodes: [], lastError: undefined })
+        return
       }
-    } catch (error) { onError(error) } finally { busy = false }
+      const codes = [...new Set(enabled.map((rule) => rule.code))]
+      let quotes: Map<string, Quote>
+      try {
+        quotes = await fetcher(codes, timeoutMs)
+      } catch (error) {
+        publish({
+          reason: 'source-failure',
+          lastCheckAt,
+          marketOpen: true,
+          ruleCount: enabled.length,
+          triggered: 0,
+          lastError: error instanceof Error ? error.message : String(error),
+          missingCodes: codes,
+          staleCodes: [],
+        })
+        onError(error)
+        return
+      }
+      if (stopped) return
+      if (quotes.size === 0) {
+        publish({
+          reason: 'source-failure',
+          lastCheckAt,
+          marketOpen: true,
+          ruleCount: enabled.length,
+          triggered: 0,
+          lastError: '行情数据源未返回任何代码',
+          missingCodes: codes,
+          staleCodes: [],
+        })
+        return
+      }
+      const missingCodes = codes.filter((code) => !quotes.get(code))
+      const staleCodes = codes.filter((code) => {
+        const quote = quotes.get(code)
+        return quote !== undefined && !eligibleQuote(quote, now)
+      })
+      const eligibleCodes = codes.filter((code) => {
+        const quote = quotes.get(code)
+        return quote !== undefined && eligibleQuote(quote, now)
+      })
+      let events: AlertEvent[] = []
+      let recordError: string | undefined
+      try {
+        events = await checkAlerts(store, quotes, now)
+      } catch (error) {
+        recordError = error instanceof Error ? error.message : String(error)
+        onError(error)
+      }
+      publish({
+        reason: events.length > 0 ? 'triggered' : eligibleCodes.length === 0 ? 'stale-quote' : 'not-triggered',
+        lastCheckAt,
+        marketOpen: true,
+        ruleCount: enabled.length,
+        triggered: events.length,
+        missingCodes,
+        staleCodes,
+        lastError: recordError,
+      })
+    } catch (error) {
+      publish({
+        reason: 'source-failure',
+        lastCheckAt,
+        marketOpen: true,
+        triggered: 0,
+        lastError: error instanceof Error ? error.message : String(error),
+      })
+      onError(error)
+    } finally { busy = false }
   }
   const timer = setInterval(() => { void tick() }, intervalMs)
   void tick()
-  return () => { stopped = true; clearInterval(timer) }
+  const stop = (() => {
+    stopped = true
+    clearInterval(timer)
+    status = { ...status, running: false, reason: 'stopped', reasonLabel: REASON_LABELS.stopped }
+  }) as AlertMonitorHandle
+  stop.getStatus = () => ({ ...status, running: !stopped && status.running })
+  return stop
 }

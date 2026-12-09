@@ -1,0 +1,8 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "leek-fund",
+  "version": "0.1.0",
+  "description": "A 股行情和自选股票工作台",
+  "license": "BSD-3-Clause",
+  "extensions": { "com.openai": { "interface": { "displayName": "行情", "shortDescription": "A 股行情和自选股", "developerName": "Zhizhi", "category": "Finance", "capabilities": ["Read", "Write"] } } }
+}

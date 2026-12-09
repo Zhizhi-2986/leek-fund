@@ -6,7 +6,7 @@
  * Tencent speed rankings, Eastmoney industry metadata, and ETF price
  * truncation to three decimals.
  */
-import type { Quote, SpeedRankingItem } from './types.js'
+import type { ParseResult, Quote, SpeedRankingItem } from './types.js'
 
 const SINA_QUOTE_URL = 'https://hq.sinajs.cn/list='
 const TENCENT_SPEED_RANKING_URL = 'https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList'
@@ -95,6 +95,31 @@ export function parseTencentSpeedRanking(payload: unknown, limit = 20): SpeedRan
     .slice(0, Math.max(0, limit))
 }
 
+/**
+ * Contract-aware variant of {@link parseTencentSpeedRanking}: an error payload
+ * or a renamed container field is a `parse-failure`, while a valid container
+ * with no rows is `no-data`.
+ */
+export function parseTencentSpeedRankingResult(
+  payload: unknown,
+  limit = 20
+): ParseResult<SpeedRankingItem[]> {
+  const root = record(payload)
+  if (!root) return { kind: 'parse-failure', data: [], error: '响应不是 JSON 对象' }
+  const data = record(root.data)
+  if (!data) return { kind: 'parse-failure', data: [], error: '响应缺少 data 字段' }
+  if (!Array.isArray(data.rank_list)) {
+    return { kind: 'parse-failure', data: [], error: '响应缺少 data.rank_list 数组（字段可能已变更）' }
+  }
+  const items = parseTencentSpeedRanking(payload, limit)
+  if (items.length > 0) return { kind: 'ok', data: items }
+  return {
+    kind: 'no-data',
+    data: [],
+    error: data.rank_list.length === 0 ? undefined : '榜单项均缺少代码/名称/价格等关键字段',
+  }
+}
+
 function sectorFromLevel(value: unknown): string {
   if (typeof value !== 'string') return ''
   const levels = value.split('-').map((item) => item.trim()).filter(Boolean)
@@ -121,6 +146,27 @@ function parseEastmoneySectors(payload: unknown): Map<string, string> {
 /** Parse one Eastmoney industry hierarchy response into its sector label. */
 export function parseEastmoneySector(payload: unknown): string {
   return parseEastmoneySectors(payload).values().next().value ?? ''
+}
+
+/**
+ * Contract-aware Eastmoney sector parse: a missing `result.data` container is
+ * a format change / error payload, while an empty data array is "no data".
+ */
+export function parseEastmoneySectorsResult(payload: unknown): ParseResult<Map<string, string>> {
+  const root = record(payload)
+  if (!root) return { kind: 'parse-failure', data: new Map(), error: '响应不是 JSON 对象' }
+  const result = record(root.result)
+  if (!result) return { kind: 'parse-failure', data: new Map(), error: '响应缺少 result 字段' }
+  if (!Array.isArray(result.data)) {
+    return { kind: 'parse-failure', data: new Map(), error: '响应缺少 result.data 数组（字段可能已变更）' }
+  }
+  const sectors = parseEastmoneySectors(payload)
+  if (sectors.size > 0) return { kind: 'ok', data: sectors }
+  return {
+    kind: 'no-data',
+    data: sectors,
+    error: result.data.length === 0 ? undefined : '板块记录缺少 SECUCODE 等关键字段',
+  }
 }
 
 /** Whether a code/name pair denotes an ETF (three-decimal display rule). */
@@ -357,6 +403,34 @@ export function parseSinaBody(body: string): Map<string, Quote> {
     if (item) result.set(item.code, item)
   }
   return result
+}
+
+/**
+ * Contract-aware Sina parse used by fixture tests (and available to future
+ * call sites): distinguishes
+ *   - `no-data`:     a known `var hq_str_…` response whose rows all lack a
+ *                    usable price (suspended / pre-open / missing fields);
+ *   - `parse-failure`: the body is not Sina quote text at all (JSON error,
+ *                    renamed prefix, changed quoting), i.e. a format change.
+ */
+export function parseSinaResponse(body: unknown): ParseResult<Map<string, Quote>> {
+  if (typeof body !== 'string') {
+    return { kind: 'parse-failure', data: new Map(), error: '响应不是文本' }
+  }
+  if (body.trim() === '') {
+    return { kind: 'no-data', data: new Map() }
+  }
+  const lines = [...body.matchAll(SINA_LINE_PATTERN)]
+  if (lines.length === 0) {
+    return {
+      kind: 'parse-failure',
+      data: new Map(),
+      error: '响应不符合 Sina 行情格式（var hq_str_<code>="…";）',
+    }
+  }
+  const quotes = parseSinaBody(body)
+  if (quotes.size > 0) return { kind: 'ok', data: quotes }
+  return { kind: 'no-data', data: quotes, error: '所有行均缺少有效名称或价格' }
 }
 
 /** Fetch Sina quotes for A-share / global-index codes. */

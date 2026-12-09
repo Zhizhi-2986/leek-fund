@@ -6,7 +6,23 @@
   font-size: 12px;
   color: var(--text-1, #333);
   user-select: none;
+  /* A-share default: red-up / green-down. */
+  --lf-up: #d05d58;
+  --lf-down: #4e9a72;
 }
+/* Preference classes are always present in the class map (even when the
+ * values equal the defaults) so the root never renders "undefined". */
+.redUp {
+  --lf-up: #d05d58;
+  --lf-down: #4e9a72;
+}
+/* Preference: green-up / red-down flips only the semantic colors. */
+.greenUp {
+  --lf-up: #4e9a72;
+  --lf-down: #d05d58;
+}
+.densityComfortable {}
+.privacyMode {}
 
 /* Top ticker: pinned indices + status-bar stocks, one row, horizontal scroll. */
 .ticker {
@@ -35,7 +51,8 @@
 .toolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border, rgba(0, 0, 0, 0.08));
   flex-shrink: 0;
@@ -56,7 +73,7 @@
   background: rgba(127, 127, 127, 0.1);
 }
 .refreshButton {
-  margin-left: auto;
+  margin-left: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -201,11 +218,20 @@
 .level1 { padding-left: 28px; }
 .level2 { padding-left: 40px; }
 
-/* Low-key up/down colors (direction stays visible via +/- signs and the
- * minute chart line); intentionally not loud. */
-.up { color: #8a8a8a; }
-.down { color: #8a8a8a; }
+/* Direction colors come from the --lf-up/--lf-down variables, so the
+ * colorScheme preference flips them everywhere without per-component logic. */
+.up { color: var(--lf-up); }
+.down { color: var(--lf-down); }
 .flat { color: inherit; opacity: 0.8; }
+
+/* Row density preference: compact rows keep the same structure with less
+ * vertical padding. */
+.densityCompact .stockRow { padding-top: 1px; padding-bottom: 1px; }
+.densityCompact .groupTitle { padding-top: 2px; padding-bottom: 2px; }
+.densityCompact .ticker { padding-top: 3px; padding-bottom: 3px; }
+.densityCompact .paneHeader { padding: 10px 12px; }
+.densityCompact .dailyCard { padding: 10px 12px; }
+.densityCompact .dailyPanel { gap: 8px; }
 
 /* Mark badges. */
 .badge {
@@ -455,15 +481,18 @@
   margin-left: 8px;
   padding: 4px 7px;
   border-radius: 7px;
-  background: #fcf3f2;
-  color: #d05d58;
+  background: rgba(127, 127, 127, 0.10);
+  color: inherit;
   font-size: 11px;
   font-weight: 500;
   vertical-align: middle;
 }
-.toneUp { color: #d05d58; }
-.toneDown { color: #4e9a72; }
-.toneDown .paneChange { color: #4e9a72; background: #f0f7f3; }
+.toneUp { color: var(--lf-up, #d05d58); }
+.toneDown { color: var(--lf-down, #4e9a72); }
+.toneUp .paneChange, .toneDown .paneChange {
+  color: inherit;
+  background: rgba(127, 127, 127, 0.10);
+}
 .viewSwitch {
   display: inline-flex;
   padding: 2px;
@@ -763,3 +792,173 @@
 }
 .alertForm input { width: 65px; }
 .alertRule { padding-top: 4px; font-variant-numeric: tabular-nums; }
+
+/* ── Freshness indicator (last successful refresh + honest state label) ── */
+.freshness {
+  margin-left: auto;
+  font-size: 10px;
+  opacity: 0.7;
+  white-space: nowrap;
+}
+.freshnessFailed { color: #c0392b; opacity: 0.9; }
+.freshnessStale { color: #b56c17; opacity: 0.9; }
+.tickerHint {
+  opacity: 0.6;
+  font-size: 11px;
+}
+.tickerStatus {
+  margin-left: auto;
+  padding-left: 10px;
+  font-size: 10px;
+  color: #b56c17;
+  white-space: nowrap;
+}
+
+/* ── K-line period selector & intraday average ────────────────────────── */
+.periodRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 4px 0 6px;
+}
+.periodBtn {
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.14));
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.periodBtn:hover { background: rgba(127, 127, 127, 0.10); }
+.periodBtn.active {
+  border-color: #2e6bd6;
+  background: rgba(46, 107, 214, 0.10);
+}
+.maContext { opacity: 0.55; }
+.averageChip { display: inline-flex; align-items: baseline; gap: 4px; }
+.averageChip em.averageNote {
+  font-style: normal;
+  font-size: 10px;
+  opacity: 0.55;
+  margin-left: 2px;
+}
+
+/* ── Position card (P&L, privacy-aware) ───────────────────────────────── */
+.privacyBadge {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 400;
+  opacity: 0.65;
+  vertical-align: middle;
+}
+.positionHint {
+  padding: 8px 0;
+  color: #9099a3;
+  font-size: 11px;
+}
+.positionGrid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+.positionCell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f8f9fa;
+}
+.positionCell b {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 700px) {
+  .positionGrid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .positionCell { padding: 9px 10px; }
+  .positionCell b { font-size: 14px; }
+}
+
+/* ── Alert monitor status ─────────────────────────────────────────────── */
+.alertMonitor {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 6px 0;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.06);
+  font-size: 11px;
+}
+.alertMonitor > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+.alertMonitor span { color: var(--text-2, #777); }
+.alertRuleState {
+  font-style: normal;
+  margin-left: 8px;
+  color: var(--text-2, #888);
+  font-size: 10px;
+}
+
+/* ── Settings / position dialog fields ────────────────────────────────── */
+.fieldLabel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+  font-size: 11px;
+  color: var(--text-2, #666);
+}
+.fieldGroup {
+  margin: 0 0 10px;
+  padding: 6px 8px 8px;
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.12));
+  border-radius: 6px;
+}
+.fieldGroup legend {
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--text-2, #666);
+}
+.radioRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 12px;
+}
+.formError {
+  margin-top: 6px;
+  color: #c0392b;
+  font-size: 11px;
+}
+.buttonDanger {
+  margin-right: auto;
+  padding: 4px 12px;
+  border: 1px solid rgba(192, 57, 43, 0.5);
+  border-radius: 4px;
+  background: transparent;
+  color: #c0392b;
+  cursor: pointer;
+  font-size: 12px;
+}
+.buttonDanger:hover { background: rgba(192, 57, 43, 0.08); }
+
+/* Shown when a refresh failed but the previous detail is still displayed. */
+.detailStale {
+  margin: 0 0 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(181, 108, 23, 0.10);
+  color: #b56c17;
+  font-size: 11px;
+}
